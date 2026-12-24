@@ -1,0 +1,35 @@
+[package]
+name = "gargot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MPL-2.0"
+description = "Turns a line of text into handwriting: pen strokes for plotters, written by a small neural network on your own computer"
+repository = "https://github.com/jordiboehme/gargot"
+documentation = "https://docs.rs/gargot"
+readme = "README.md"
+keywords = ["handwriting", "plotter", "neural-network", "strokes", "svg"]
+categories = ["graphics", "text-processing"]
+include = ["/src/**", "/examples/write.rs", "/README.md", "/LICENSE"]
+
+[features]
+# What the example `sheet` needs to look inside. Not part of the API: it can
+# change in any release.
+tools = []
+
+# As low as they work: programs that use this crate pin their own versions.
+[dependencies]
+kurbo = "0.13"
+serde = { version = "1", features = ["derive"] }
+# 1.0.157 fixes three security problems.
+serde_json = "1.0.157"
+sha2 = "0.11"
+thiserror = "2"
+zip = { version = "9.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[[example]]
+name = "sheet"
+required-features = ["tools"]
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]

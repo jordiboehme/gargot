@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
-    <img src="assets/banner-light.svg" width="720" alt="The word Gargot in handwriting, and below it, smaller: Your words, my scribble. A pen draws it stroke by stroke">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/jordiboehme/gargot/main/assets/banner-dark.svg">
+    <img src="https://raw.githubusercontent.com/jordiboehme/gargot/main/assets/banner-light.svg" width="720" alt="The word Gargot in handwriting, and below it, smaller: Your words, my scribble. A pen draws it stroke by stroke">
   </picture>
 </p>
 
@@ -16,6 +16,8 @@
 <p align="center">
   <a href="#status">Status</a> ·
   <a href="#what-it-does">Features</a> ·
+  <a href="#use-it">Use it</a> ·
+  <a href="#made-for">Made for</a> ·
   <a href="#built-on-ductus">Built on Ductus</a> ·
   <a href="#the-model">The model</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
@@ -25,7 +27,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/jordiboehme/gargot" alt="License: MPL-2.0"></a>
   <a href="#status"><img src="https://img.shields.io/badge/status-early-orange" alt="Status: early"></a>
-  <a href="https://github.com/jordiboehme/crystalline"><img src=".github/badges/works-best-with-crystalline.svg" alt="Works best with Crystalline"></a>
+  <a href="https://github.com/jordiboehme/crystalline"><img src="https://raw.githubusercontent.com/jordiboehme/gargot/main/.github/badges/works-best-with-crystalline.svg" alt="Works best with Crystalline"></a>
   <a href="https://ko-fi.com/V7V31T6CL9"><img src="https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=kofi&logoColor=white" alt="Support on Ko-fi"></a>
 </p>
 
@@ -37,32 +39,71 @@ It gives you the path of the pen, so a pen plotter can write it with a real pen.
 
 ## Status
 
-Early. The engine works, but its code is not in this repository yet. I wrote it for [FlatCraft](https://github.com/jordiboehme/flatcraft), my app for cutting plotters. It moves here after the FlatCraft release that brings handwriting.
-
-What you find here today: the [model](#the-model), and the tools that build and check it.
+Early, but it writes. The crate is young, so the API can still change between 0.x versions.
 
 ## What it does
 
 - **Text in, strokes out.** You get a list of pen strokes with their points, in the order a hand would write them.
-- **Umlauts, accents and signs.** The network only learned English. Gargot adds the marks for German, Spanish, French, Polish, Czech and more. It also draws the signs the network can't write.
+- **Umlauts, accents and signs.** The network only learned English. Gargot adds the marks for German, Spanish, Catalan (yes, "col·lecció" works), French, Polish, Czech and more. It also draws the signs the network can't write.
 - **It reads its own writing.** A second network reads every try, and the best one wins. If a line is still hard to read, Gargot tells you.
 - **From wild to neat.** You choose how careful the hand is.
 - **Everything local.** No account, no cloud. Plain Rust on the CPU, no Python and no GPU. A line takes about 3 seconds on my Mac.
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/accents-dark.svg">
-    <img src="assets/accents-light.svg" width="640" alt="Three handwritten lines: Grüße aus Köln, ça va? - ¡Mañana será otro día! - Un gargot fet amb cura">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/jordiboehme/gargot/main/assets/accents-dark.svg">
+    <img src="https://raw.githubusercontent.com/jordiboehme/gargot/main/assets/accents-light.svg" width="640" alt="Three handwritten lines: Grüße aus Köln, ça va? - ¡Mañana será otro día! - Un gargot fet amb cura">
   </picture>
 </p>
 
 It has limits. Greek, Cyrillic, Arabic, Hebrew and other scripts don't work. The network finds some languages harder than others: Polish and Croatian need more tries than German or Spanish.
 
+## Use it
+
+Gargot is a Rust library. It needs Rust 1.99 or newer and the [model](#the-model).
+
+```sh
+cargo add gargot
+```
+
+```rust
+use gargot::{Control, Model, Options};
+
+let model = Model::from_bytes(&std::fs::read("ductus-base-1.fchw")?)?;
+let options = Options::default().neatness(0.7).seed(7);
+let line = model.write("Grüße aus Köln", &options, &Control::new())?;
+
+for stroke in &line.strokes {
+    // Points as [x, y]. A capital letter is 1.0 high, the letters stand on y = 0.
+}
+```
+
+Good to know:
+
+- **Another seed, another try.** Keep the strokes, not the seed: another computer may round differently.
+- **It takes seconds, not milliseconds.** Call it on a thread of its own. `Control` tells how far it is, and stops it.
+- **On a small server** use `Options::threads(1)`, so the rest keeps running.
+
+Just want to see it write? This makes an SVG:
+
+```sh
+cargo run --release --example write -- out/ductus-base-1.fchw hello.svg "Hello there"
+```
+
+## Made for
+
+I write Gargot for two apps of mine. Both are free and open source:
+
+- **[FlatCraft](https://flatcraft.diy)** is for your cutting plotter: vinyl, paper, and pens too. It keeps good machines out of landfill, with pro results and a journal that remembers every cut. Handwriting for cards and gift tags comes with the next version.
+- **[Notedown](https://github.com/jordiboehme/notedown)** reads the handwriting on your Supernote and turns it into Markdown for you and your AI agents. The idea for Gargot is the way back: text that lands in your notes as ink. That one is not built yet.
+
+You use Gargot, too? Tell me in an [issue](https://github.com/jordiboehme/gargot/issues), and I'll add your project here.
+
 ## Built on Ductus
 
 Gargot would not exist without [**Ductus**](https://github.com/milar111/Ductus) by **Daniel Yordanov**. Ductus learns your handwriting and lets a pen plotter write with it. Daniel trained the network that writes and the one that reads it back. The trick to let the second one judge the first comes from Ductus, too. He put it all on GitHub for everybody and kindly let me use his models. Thank you, Daniel!
 
-If you want a model of your own hand, go to Ductus: it has the recorder and the training. Gargot has neither.
+If you want a model of your own hand, go to Ductus: it has the recorder and the training. Gargot has neither, but it can use the model you made there (`Model::with_writer`). That part is new and needs testers.
 
 Two more thanks:
 
@@ -71,7 +112,7 @@ Two more thanks:
 
 The Rust code is new. It was written from the paper and from the names and sizes in the model files, not from the Ductus source.
 
-They are not part of Gargot and don't endorse it. If something is wrong here, it's my fault.
+None of these people are part of Gargot or endorse it. If something is wrong here, it's my fault.
 
 ## The model
 

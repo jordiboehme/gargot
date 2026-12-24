@@ -1,0 +1,270 @@
+//! The network that reads: it reads a try back, says how well the words can
+//! be read, and where in the ink it read each letter.
+
+use crate::model::Model;
+use crate::net::{Cell, Linear};
+use crate::writer::Ink;
+
+/// A try with a score below this can be read well.
+pub(crate) const PASS: f32 = 0.15;
+
+/// How a try reads.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Reading {
+    /// The CTC loss per letter: lower is better, infinite when the ink
+    /// cannot hold the text at all.
+    pub score: f32,
+    /// For each letter, the point at which it was read. Empty when the
+    /// score is infinite.
+    pub at: Vec<usize>,
+}
+
+/// Reads `ink`, which should say `text` (numbers of the alphabet).
+pub(crate) fn read(m: &Model, ink: &Ink, text: &[usize]) -> Reading {
+    let log_probs = log_probs(m, ink);
+    match (score(&log_probs, text), places(&log_probs, text)) {
+        (score, Some(at)) if score.is_finite() => Reading { score, at },
+        _ => Reading {
+            score: f32::INFINITY,
+            at: Vec::new(),
+        },
+    }
+}
+
+/// How well `ink` reads as each of the `texts`; lower is better.
+pub(crate) fn read_as(m: &Model, ink: &Ink, texts: &[Vec<usize>]) -> Vec<f32> {
+    let log_probs = log_probs(m, ink);
+    texts.iter().map(|t| score(&log_probs, t)).collect()
+}
+
+/// For every point the log probability of each class: 0 is "no letter
+/// here", then the letters of the alphabet.
+fn log_probs(m: &Model, ink: &Ink) -> Vec<Vec<f32>> {
+    let points = &ink.points;
+    let deviation = |of: fn(&crate::writer::InkPoint) -> f32| {
+        let n = points.len().max(1) as f32;
+        let mean = points.iter().map(of).sum::<f32>() / n;
+        let variance = points.iter().map(|p| (of(p) - mean).powi(2)).sum::<f32>() / n;
+        if variance == 0.0 {
+            1.0
+        } else {
+            variance.sqrt()
+        }
+    };
+    let (sx, sy) = (deviation(|p| p.dx), deviation(|p| p.dy));
+    let mut values: Vec<Vec<f32>> = points
+        .iter()
+        .map(|p| vec![p.dx / sx, p.dy / sy, f32::from(u8::from(p.lift))])
+        .collect();
+    for layer in 0..m.header().reader_layers {
+        let run = |suffix: &str, backwards: bool| {
+            let cell = Cell::new(m, "reader.lstm", &format!("_l{layer}{suffix}"));
+            let mut state = cell.start();
+            let mut out = vec![Vec::new(); values.len()];
+            for step in 0..values.len() {
+                let i = if backwards {
+                    values.len() - 1 - step
+                } else {
+                    step
+                };
+                cell.step(&values[i], &mut state);
+                out[i] = state.h.clone();
+            }
+            out
+        };
+        let (forward, backward) = (run("", false), run("_reverse", true));
+        values = forward
+            .into_iter()
+            .zip(backward)
+            .map(|(f, b)| [f, b].concat())
+            .collect();
+    }
+    let last = Linear::new(m, "reader.fc");
+    values.iter().map(|v| log_softmax(last.run(v))).collect()
+}
+
+fn log_softmax(mut v: Vec<f32>) -> Vec<f32> {
+    let total = v.iter().copied().fold(f32::NEG_INFINITY, log_add);
+    for x in &mut v {
+        *x -= total;
+    }
+    v
+}
+
+/// `ln(exp(a) + exp(b))`.
+fn log_add(a: f32, b: f32) -> f32 {
+    let top = a.max(b);
+    if top == f32::NEG_INFINITY {
+        return top;
+    }
+    top + (a.min(b) - top).exp().ln_1p()
+}
+
+/// The classes a reading of `text` passes: a blank around every letter.
+fn lattice(text: &[usize]) -> Vec<usize> {
+    let letters = text.iter().flat_map(|c| [c + 1, 0]);
+    std::iter::once(0).chain(letters).collect()
+}
+
+/// From which places before it a place of the lattice can be reached in one
+/// point: itself, the one before, and past a blank between two different
+/// letters.
+fn sources(lattice: &[usize], i: usize) -> impl Iterator<Item = usize> {
+    let skip = i >= 2 && lattice[i] != 0 && lattice[i] != lattice[i - 2];
+    [Some(i), i.checked_sub(1), skip.then(|| i - 2)]
+        .into_iter()
+        .flatten()
+}
+
+/// The CTC loss of `text`, per letter.
+fn score(log_probs: &[Vec<f32>], text: &[usize]) -> f32 {
+    let lattice = lattice(text);
+    let mut now = vec![f32::NEG_INFINITY; lattice.len()];
+    for (t, p) in log_probs.iter().enumerate() {
+        now = (0..lattice.len())
+            .map(|i| {
+                let before = if t == 0 {
+                    if i < 2 { 0.0 } else { f32::NEG_INFINITY }
+                } else {
+                    sources(&lattice, i)
+                        .map(|j| now[j])
+                        .fold(f32::NEG_INFINITY, log_add)
+                };
+                before + p[lattice[i]]
+            })
+            .collect();
+    }
+    let end = now.iter().rev().take(2).copied();
+    let score = -end.fold(f32::NEG_INFINITY, log_add) / text.len().max(1) as f32;
+    if score.is_nan() { f32::INFINITY } else { score }
+}
+
+/// Where the most likely reading of `text` has each letter: the point at
+/// which the letter is clearest. `None` when the ink cannot hold the text.
+fn places(log_probs: &[Vec<f32>], text: &[usize]) -> Option<Vec<usize>> {
+    let lattice = lattice(text);
+    let mut best = vec![f32::NEG_INFINITY; lattice.len()];
+    let mut came_from = Vec::with_capacity(log_probs.len());
+    for (t, p) in log_probs.iter().enumerate() {
+        let step: Vec<(f32, usize)> = (0..lattice.len())
+            .map(|i| {
+                let (before, from) = if t == 0 {
+                    (if i < 2 { 0.0 } else { f32::NEG_INFINITY }, i)
+                } else {
+                    sources(&lattice, i)
+                        .map(|j| (best[j], j))
+                        .max_by(|a, b| a.0.total_cmp(&b.0))?
+                };
+                Some((before + p[lattice[i]], from))
+            })
+            .collect::<Option<_>>()?;
+        best = step.iter().map(|s| s.0).collect();
+        came_from.push(step.into_iter().map(|s| s.1).collect::<Vec<_>>());
+    }
+    let mut i = (0..lattice.len())
+        .rev()
+        .take(2)
+        .max_by(|a, b| best[*a].total_cmp(&best[*b]))?;
+    if !best[i].is_finite() {
+        return None;
+    }
+    // Back through the reading: the clearest point of each letter.
+    let mut at: Vec<Option<(f32, usize)>> = vec![None; text.len()];
+    for t in (0..log_probs.len()).rev() {
+        if i % 2 == 1 {
+            let clear = log_probs[t][lattice[i]];
+            let place = &mut at[i / 2];
+            if place.is_none_or(|(most, _)| clear > most) {
+                *place = Some((clear, t));
+            }
+        }
+        i = came_from[t][i];
+    }
+    at.into_iter().map(|p| p.map(|(_, t)| t)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::testing::{real_model, tiny, tiny_reference};
+    use crate::writer::{InkPoint, write};
+
+    fn ink(steps: &[[f32; 3]]) -> Ink {
+        let point = |s: &[f32; 3]| InkPoint {
+            dx: s[0],
+            dy: s[1],
+            lift: s[2] > 0.5,
+            letter: 0,
+        };
+        Ink {
+            points: steps.iter().map(point).collect(),
+        }
+    }
+
+    #[test]
+    fn the_tiny_reader_matches_pytorch() {
+        let (m, r) = (tiny(), tiny_reference());
+        let ink = ink(&r.steps);
+        let found = log_probs(&m, &ink);
+        assert_eq!(found.len(), r.log_probs.len());
+        for (a, b) in found.iter().flatten().zip(r.log_probs.iter().flatten()) {
+            assert!((a - b).abs() < 1e-4, "{a} {b}");
+        }
+        let score = read(&m, &ink, &r.text).score;
+        assert!((score - r.score).abs() < 1e-4, "{score} {}", r.score);
+    }
+
+    #[test]
+    fn letters_are_read_in_order() {
+        let (m, r) = (tiny(), tiny_reference());
+        for text in [&r.text[..], &[1, 1, 1], &[2]] {
+            let at = read(&m, &ink(&r.steps), text).at;
+            assert_eq!(at.len(), text.len());
+            assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+            assert!(at.iter().all(|i| *i < r.steps.len()));
+        }
+    }
+
+    #[test]
+    fn too_little_ink_never_passes() {
+        let (m, r) = (tiny(), tiny_reference());
+        for n in 0..3 {
+            let found = read(&m, &ink(&r.steps[..n]), &r.text);
+            assert_eq!(found.score, f32::INFINITY, "{n}");
+            assert!(found.at.is_empty(), "{n}");
+        }
+        // Twins need a gap between them: 3 points are not enough for "aab".
+        assert_eq!(
+            read(&m, &ink(&r.steps[..3]), &[1, 1, 2]).score,
+            f32::INFINITY
+        );
+    }
+
+    #[test]
+    fn broken_ink_never_passes() {
+        let (m, r) = (tiny(), tiny_reference());
+        let mut steps = r.steps.clone();
+        steps[7][0] = f32::NAN;
+        let found = read(&m, &ink(&steps), &r.text);
+        assert_eq!((found.score, found.at.len()), (f32::INFINITY, 0));
+    }
+
+    #[test]
+    #[ignore = "needs the real model"]
+    fn wrong_words_score_worse() {
+        let (m, _) = real_model();
+        let text = |s: &str| -> Vec<usize> {
+            let number = |c| m.alphabet().iter().position(|a| *a == c).unwrap();
+            s.chars().map(number).collect()
+        };
+        let right = text("Hello from Rust");
+        let ink = (0..64)
+            .filter_map(|seed| write(&m, &right, 1.3, seed, &AtomicBool::new(false)))
+            .find(|ink| read(&m, ink, &right).score < PASS)
+            .expect("one of 64 tries passes");
+        let wrong = read(&m, &ink, &text("Jelly farm Dust")).score;
+        assert!(wrong > 5.0 * PASS, "{wrong}");
+    }
+}

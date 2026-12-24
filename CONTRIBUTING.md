@@ -1,14 +1,36 @@
 # Contributing to Gargot
 
-Thanks for helping! The engine is not here yet (see [Status](README.md#status)), so today this is about the model and its tools.
+Thanks for helping! Samples in your language help as much as code: tell me which words look wrong.
 
 ## Test
 
 ```sh
+cargo fmt --all --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+cargo deny check
 python3 -m unittest discover -s tests
 ```
 
-The tools use only the Python standard library. Please keep it that way.
+Some tests need the real model. Download it first, then:
+
+```sh
+GARGOT_MODEL="$PWD/out/ductus-base-1.fchw" cargo test --release -- --ignored
+```
+
+Two of them compare with the numbers before rounding and fail with the released model. They need a model file with `"dtype": "f32"`, the two Ductus files and `reference.bin` from `tools/reference.py real` in one folder.
+
+The tools in `tools/` use only the Python standard library. Please keep it that way.
+
+After a change to the writing, make a sample sheet before and after with the same seed and look at both:
+
+```sh
+cargo run --release --features tools --example sheet -- sheet out/ductus-base-1.fchw out/sheet.svg 11
+```
+
+## Clean room
+
+The network code is written from [the paper by Alex Graves](https://arxiv.org/abs/1308.0850) and from the names and sizes in the model files. Please don't copy or translate code from other projects. Dependencies must have a permissive or MPL license, and their version should be as low as it works, because apps pin their own.
 
 ## Add a model
 
