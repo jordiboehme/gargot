@@ -1,0 +1,8 @@
+__pycache__/
+/out/
+/target/
+
+# Models live in the releases, never in git.
+*.pth
+*.fchw
+!/tests/fixtures/*.pth

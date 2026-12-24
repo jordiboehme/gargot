@@ -1,0 +1,120 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+    <img src="assets/banner-light.svg" width="720" alt="The word Gargot in handwriting, and below it, smaller: Your words, my scribble. A pen draws it stroke by stroke">
+  </picture>
+</p>
+
+<h1 align="center">Gargot</h1>
+
+<p align="center">
+  <strong>Your words, my scribble.</strong><br>
+  Type a line and get it back as handwriting: real pen strokes, not a font and not a picture.<br>
+  A small neural network in plain Rust that runs on your own computer.
+</p>
+
+<p align="center">
+  <a href="#status">Status</a> ·
+  <a href="#what-it-does">Features</a> ·
+  <a href="#built-on-ductus">Built on Ductus</a> ·
+  <a href="#the-model">The model</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="#sponsors">Sponsor</a>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/jordiboehme/gargot" alt="License: MPL-2.0"></a>
+  <a href="#status"><img src="https://img.shields.io/badge/status-early-orange" alt="Status: early"></a>
+  <a href="https://github.com/jordiboehme/crystalline"><img src=".github/badges/works-best-with-crystalline.svg" alt="Works best with Crystalline"></a>
+  <a href="https://ko-fi.com/V7V31T6CL9"><img src="https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=kofi&logoColor=white" alt="Support on Ko-fi"></a>
+</p>
+
+*Gargot* is Catalan for a scribble: messy handwriting, or lines somebody draws without much care. You say it "gər-GOT".
+
+A handwriting font repeats itself. Every "e" is the same "e", and on a card people notice. Gargot writes each letter new, so no two are quite the same. The words at the top of this page were written by Gargot itself.
+
+It gives you the path of the pen, so a pen plotter can write it with a real pen.
+
+## Status
+
+Early. The engine works, but its code is not in this repository yet. I wrote it for [FlatCraft](https://github.com/jordiboehme/flatcraft), my app for cutting plotters. It moves here after the FlatCraft release that brings handwriting.
+
+What you find here today: the [model](#the-model), and the tools that build and check it.
+
+## What it does
+
+- **Text in, strokes out.** You get a list of pen strokes with their points, in the order a hand would write them.
+- **Umlauts, accents and signs.** The network only learned English. Gargot adds the marks for German, Spanish, French, Polish, Czech and more. It also draws the signs the network can't write.
+- **It reads its own writing.** A second network reads every try, and the best one wins. If a line is still hard to read, Gargot tells you.
+- **From wild to neat.** You choose how careful the hand is.
+- **Everything local.** No account, no cloud. Plain Rust on the CPU, no Python and no GPU. A line takes about 3 seconds on my Mac.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/accents-dark.svg">
+    <img src="assets/accents-light.svg" width="640" alt="Three handwritten lines: Grüße aus Köln, ça va? - ¡Mañana será otro día! - Un gargot fet amb cura">
+  </picture>
+</p>
+
+It has limits. Greek, Cyrillic, Arabic, Hebrew and other scripts don't work. The network finds some languages harder than others: Polish and Croatian need more tries than German or Spanish.
+
+## Built on Ductus
+
+Gargot would not exist without [**Ductus**](https://github.com/milar111/Ductus) by **Daniel Yordanov**. Ductus learns your handwriting and lets a pen plotter write with it. Daniel trained the network that writes and the one that reads it back. The trick to let the second one judge the first comes from Ductus, too. He put it all on GitHub for everybody and kindly let me use his models. Thank you, Daniel!
+
+If you want a model of your own hand, go to Ductus: it has the recorder and the training. Gargot has neither.
+
+Two more thanks:
+
+- **Alex Graves** for the idea behind the network: [Generating Sequences With Recurrent Neural Networks](https://arxiv.org/abs/1308.0850) (2013).
+- **The researchers of the [IAM On-Line Handwriting Database](https://fki.tic.heia-fr.ch/databases/iam-on-line-handwriting-database)** and everybody who wrote for it. The model learned from their lines.
+
+The Rust code is new. It was written from the paper and from the names and sizes in the model files, not from the Ductus source.
+
+They are not part of Gargot and don't endorse it. If something is wrong here, it's my fault.
+
+## The model
+
+The model is a file of about 15 MB. It is not in git. Every model has its own [release](https://github.com/jordiboehme/gargot/releases), and the file of a release never changes. A new model gets a new release.
+
+Get it (Python 3.9 or newer, no packages):
+
+```sh
+git clone https://github.com/jordiboehme/gargot
+cd gargot
+python3 -I tools/model.py fetch models/ductus-base-1.json out
+```
+
+It downloads the file and checks its SHA-256. A wrong file never ends up in the folder. For your own build you can also take the address and the checksum from [`models/ductus-base-1.json`](models/ductus-base-1.json).
+
+You don't have to trust my file. This makes it from the original Ductus files and gives the same bytes:
+
+```sh
+python3 -I tools/model.py build models/ductus-base-1.json out
+```
+
+Once a week a job looks if the files in the Ductus repository changed, and opens an issue if they did. A new model never comes in by itself: I look at its handwriting first.
+
+### May I use the model?
+
+Please read this before you build something with it. The code here and the model have different terms:
+
+- **The code** is under the [MPL-2.0](LICENSE).
+- **The model** comes from Ductus, which is under the [MIT license](models/LICENSE-Ductus.txt). It learned from the IAM database, which is free for non-commercial research. The Ductus README says that the model follows the same terms.
+
+## Something wrong?
+
+[Open an issue](https://github.com/jordiboehme/gargot/issues). For a security problem, read [SECURITY.md](SECURITY.md).
+
+## Sponsors
+
+Gargot is free and open source. If it wrote your cards for you, you can support the work here:
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/V7V31T6CL9)
+[![PayPal](https://img.shields.io/badge/PayPal-sponsor-blue?logo=paypal)](https://paypal.me/jordiboehmelopez)
+
+And give [Ductus](https://github.com/milar111/Ductus) a star.
+
+## License
+
+[MPL-2.0](https://www.mozilla.org/en-US/MPL/2.0/) for the code. The model has [its own terms](#may-i-use-the-model).

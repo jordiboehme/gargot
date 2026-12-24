@@ -1,0 +1,66 @@
+name: Upstream
+
+# Looks once a week if the source files of a model changed in their own
+# repository, and if the released model can still be downloaded. A change opens
+# an issue. It never brings in a new model.
+on:
+  schedule:
+    # Wednesdays 06:23 UTC. Off the hour, when the runners are less busy.
+    - cron: '23 6 * * 3'
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: upstream
+  cancel-in-progress: false
+
+jobs:
+  look:
+    name: look
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write # tell about a change
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the source files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          for model in models/*.json; do
+            name=$(basename "$model" .json)
+            code=0
+            found=$(python3 -I tools/model.py check "$model") || code=$?
+            echo "$found"
+            case "$code" in
+              0) continue ;;
+              1) ;;
+              *) exit "$code" ;;
+            esac
+            title="The source files of $name changed"
+            open=$(gh issue list --state open --limit 200 --json title --jq '.[].title')
+            if grep -qxF -- "$title" <<<"$open"; then
+              echo "there is an open issue already"
+              continue
+            fi
+            {
+              # shellcheck disable=SC2016 # the backticks are Markdown
+              printf 'The weekly check compared the pins in `%s` with the source repository:\n\n```\n%s\n```\n\n' "$model" "$found"
+              echo 'Nothing was changed here. Look at the new files, make a sample and decide if they become a new model.'
+            } >"$RUNNER_TEMP/issue.md"
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+          done
+
+      - name: Download the released models
+        run: |
+          set -euo pipefail
+          for model in models/*.json; do
+            python3 -I tools/model.py fetch "$model" out
+          done

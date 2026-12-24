@@ -1,0 +1,26 @@
+{
+  "name": "ductus-base-1",
+  "file": "ductus-base-1.fchw",
+  "size": 14739181,
+  "sha256": "8809b1fd281e7d27ce2fc771a75adbcb2a80c820534e70a6ad7c8cc655a4ffb7",
+  "url": "https://github.com/jordiboehme/gargot/releases/download/model-ductus-base-1/ductus-base-1.fchw",
+  "header_name": "ductus-base",
+  "dtype": "f16",
+  "cap_height": 269.0,
+  "x_height": 138.0,
+  "source": {
+    "repository": "milar111/Ductus",
+    "commit": "47efe98c0c33cf5840c9ea4b4e1d5ed9da7e1e74",
+    "license": { "path": "LICENSE", "blob": "6d46d02462f90914e59be57d326307fcef6959bf" },
+    "writer": {
+      "path": "checkpoints/pretrained_model.pth",
+      "sha256": "9fade298030ca5141945520effe37928d6e4a77e22246284ca0c05d61fa6e1ff",
+      "blob": "6a7d60a377dacd5878ebec1adda1f1cedbff796e"
+    },
+    "reader": {
+      "path": "checkpoints/recognizer.pth",
+      "sha256": "1aca4e696544f85563219c3411a81e7149d06f5f6a722856ac3817576ba476a4",
+      "blob": "9740b9ee6327a8fdf55dafb34c44957503e7dd48"
+    }
+  }
+}

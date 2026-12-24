@@ -1,0 +1,74 @@
+name: Model
+
+# Builds a model from its source files and publishes it as a release. Started
+# by hand. The release is made only when the checksum is the one in models/,
+# and a release that is there is never touched.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: The name of a file in models/, without .json
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: model
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and check
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          [[ "$MODEL" =~ ^[a-z0-9-]+$ ]] || { echo "not the name of a model"; exit 1; }
+          python3 -I tools/model.py build "models/$MODEL.json" out
+          cp models/LICENSE-Ductus.txt out/
+          (cd out && sha256sum -- * >SHA256SUMS && cat SHA256SUMS)
+          cp "models/$MODEL.md" notes.md
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: model
+          path: |
+            out/
+            notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish
+    needs: build
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: model
+
+      # Never "latest": that word is for releases of the engine.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          (cd out && sha256sum -c SHA256SUMS)
+          gh release create "model-$MODEL" out/* --target "$GITHUB_SHA" --title "Model $MODEL" --notes-file notes.md --latest=false
