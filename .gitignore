@@ -6,3 +6,4 @@ __pycache__/
 *.pth
 *.fchw
 !/tests/fixtures/*.pth
+!/tests/fixtures/tiny.fchw

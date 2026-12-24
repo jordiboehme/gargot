@@ -1,0 +1,53 @@
+German: Schöne Grüße aus Köln, liebe Bärbel!
+German: Zwölf große Äpfel für das süße Mädchen.
+German: Übermorgen backt Jörg einen Käsekuchen.
+Spanish: Mañana será un día increíble, ¿verdad?
+Spanish: El pingüino comió jamón y piña.
+Spanish: ¡Feliz cumpleaños, querida Inés!
+French: Où est passé le garçon à la fenêtre ?
+French: Ma sœur a goûté un gâteau près de L'Haÿ.
+French: Noël arrive bientôt, quelle joie naïve !
+Portuguese: A avó não põe açúcar no café.
+Portuguese: O coração da mãe é três vezes maior.
+Portuguese: Amanhã às nove vamos à praia.
+Italian: Perché non è così facile?
+Italian: La città è più bella di sera.
+Italian: Però il caffè lo offro io, lunedì.
+Polish: Zażółć gęślą jaźń, mój przyjacielu.
+Polish: Koń i źrebię piją świeżą wodę.
+Polish: Dziękuję za miły list, Łukasz.
+Czech: Příliš žluťoučký kůň pěl ďábelské ódy.
+Czech: Děkuji za krásný večer, Aničko.
+Czech: Můj strýček šel ráno na houby.
+Slovak: Vŕba stojí vedľa stĺpa pri ceste.
+Slovak: Ďakujem, veľmi ma to potešilo.
+Slovak: Päť ťažkých kameňov leží v tráve.
+Hungarian: Árvíztűrő tükörfúrógép a műhelyben.
+Hungarian: Boldog születésnapot, kedves Erzsébet!
+Hungarian: Gyönyörű őszi idő van ma.
+Romanian: Mulțumesc, și ție o zi frumoasă.
+Romanian: În grădină înfloresc trandafiri și lalele.
+Romanian: Braşov şi Constanţa în scrierea veche.
+Croatian: Đak je došao kući s knjigom.
+Croatian: Sretan rođendan, draga Željka!
+Croatian: Noć je topla, a čaj još vruć.
+Slovenian: Vse najboljše za tvoj praznik, Živa.
+Slovenian: Mačka spi na žametni blazini.
+Slovenian: Jutri gremo peš čez most.
+Swedish: Älgen går över den blå ån.
+Swedish: Tack för en härlig kväll på sjön.
+Swedish: Åsa köpte smör och två ägg.
+Danish: Kære Søren, tak for den søde gave.
+Danish: Rødgrød med fløde på en blå tallerken.
+Danish: Ærlig talt, æblerne smager godt.
+Signs: Nur 25 % für 10 €, oder $12!
+Signs: ¿Qué tal? ¡Muy bien!
+Signs: „Hallo“ – “Hello” … «Salut»
+Signs: mail@example.com #1 * [a] {b} <c> x_y 1+2=3 a/b
+Signs: ‚eins‘ — ‹deux› (three) - "four" & 'five'
+Signs: Hello World: it's 7:30; hǎo, HELLO THEM
+Signs: 21 °C ~ £5 | C:\temp ^ ` ´
+Capitals: HAPPY BIRTHDAY!
+Capitals: ALLES GUTE, MÜTTERCHEN!
+Capitals: FELIZ CUMPLEAÑOS, I LOVE YOU
+Capitals: OVER A LAZY DOG, For MUM and DAD
