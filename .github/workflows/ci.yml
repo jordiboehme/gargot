@@ -106,6 +106,9 @@ jobs:
       - name: Test the model tools
         run: python3 -m unittest discover -s tests
 
+      - name: The version has its release notes
+        run: python3 tools/release_notes.py
+
   workflow-lint:
     name: workflow-lint
     timeout-minutes: 10

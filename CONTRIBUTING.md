@@ -43,6 +43,19 @@ A released model is never changed. A better one gets a new name.
 
 Please only suggest a model when its author allows it.
 
+## Release
+
+Every release has notes in `release-notes/v<version>.md`. They are written in the pull request that raises the version, and they become the text of the release on GitHub. `python3 tools/release_notes.py` checks them. Without them nothing is published.
+
+- The first line is a motto: `# Mischief Managed`. It names what the release is about. Mottos come from fantasy and adventure, from the stories where writing is magic: maps, diaries, spells and old doors. The name of the release stays the version.
+- One line under it says what the release is about.
+- Then the sections "New & Noteworthy", "Fixes" and "Breaking changes". One of the first two can be left out. "Breaking changes" is always there, and says "None." when there are none.
+- Write what changes for somebody who uses the crate, not what changed in the code. For a fix, name what they could see.
+- Say it when the same text and seed give other strokes than before. It is not a breaking change, but people notice it.
+- Short sentences and plain words. The motto is the joke, the rest is useful.
+
+After the merge the maintainer pushes the tag `v<version>`. The "Release" workflow publishes the crate and makes the release.
+
 ## Commits
 
 Plain conventional commits (`feat:`, `fix:`, `docs:` and so on). Keep a pull request to one topic.
