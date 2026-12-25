@@ -607,19 +607,22 @@ fn baseline(s: &Strokes, text: &[char], beside: &[Point]) -> Affine {
     let mut feet: Vec<Point> = feet.filter_map(|(i, _)| of(i)).collect();
     // The network is ahead of the pen, so the tail of a y can count as the o
     // after it. In a short word that would be the foot of the word.
-    let line = line_through(beside);
+    let line = line_through(beside, 0.0);
     if let Some((slope, height)) = line {
         feet.retain(|p| p.y - (height + slope * p.x) < TAIL);
     }
-    let (slope, height) = line_through(&feet).or(line).unwrap_or_else(|| {
-        let ink = around(s.0.iter().flatten().map(|p| p.0));
-        (0.0, ink.map_or(0.0, |b| b.y1))
-    });
+    let (slope, height) = line_through(&feet, line.map_or(0.0, |l| l.0))
+        .or(line)
+        .unwrap_or_else(|| {
+            let ink = around(s.0.iter().flatten().map(|p| p.0));
+            (0.0, ink.map_or(0.0, |b| b.y1))
+        });
     Affine::new([1.0, -slope, 0.0, 1.0, 0.0, -height])
 }
 
-/// The slope of the line through `feet` and its height at x = 0.
-fn line_through(feet: &[Point]) -> Option<(f64, f64)> {
+/// The slope of the line through `feet` and its height at x = 0. Too few feet
+/// say nothing about the slope: it is `usual` then.
+fn line_through(feet: &[Point], usual: f64) -> Option<(f64, f64)> {
     // The middle of the slopes between all pairs: a letter whose tail went
     // to its neighbour does not tilt it.
     let mut slopes = Vec::new();
@@ -629,9 +632,13 @@ fn line_through(feet: &[Point]) -> Option<(f64, f64)> {
             slopes.extend(others.map(|b| (b.y - a.y) / (b.x - a.x)));
         }
     }
-    let slope = Some(median(slopes))
-        .filter(|s| s.abs() <= STEEPEST)
-        .unwrap_or(0.0);
+    let slope = if slopes.is_empty() {
+        usual
+    } else {
+        Some(median(slopes))
+            .filter(|s| s.abs() <= STEEPEST)
+            .unwrap_or(0.0)
+    };
     let heights: Vec<f64> = feet.iter().map(|p| p.y - slope * p.x).collect();
     (!heights.is_empty()).then(|| (slope, median(heights)))
 }
@@ -992,6 +999,13 @@ mod tests {
         let u = |to: Affine| (to * s.0[2][1].0).y;
         let to = baseline(&s, &['y', 'o', 'u'], &beside);
         assert!(u(to).abs() < 1e-9, "{}", u(to));
+        // The slope of three letters is that of the letters around them.
+        let sloping: Vec<Point> = beside
+            .iter()
+            .map(|p| Point::new(p.x, 3.0 + 0.1 * p.x))
+            .collect();
+        let to = baseline(&row(0.1), &['a', 'b', 'c'], &sloping);
+        assert!((to * row(0.1).0[5][1].0).y.abs() < 1e-9);
         // No letter that stands: the line of the others counts.
         s.0.truncate(1);
         let to = baseline(&s, &['y'], &beside);
