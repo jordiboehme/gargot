@@ -163,6 +163,28 @@ fn take_tail(s: &mut Strokes, index: usize) {
     }
 }
 
+/// Gives the B that stands in for a sharp s the end of its lower bow back,
+/// which the network makes while it is at the next letter already.
+fn take_bow(s: &mut Strokes, index: usize) {
+    let all = s.0.iter().flatten();
+    let own = around(all.filter(|p| p.1 == index).map(|p| p.0));
+    let Some(right) = own.map(|b| b.x1) else {
+        return;
+    };
+    for stroke in &mut s.0 {
+        let Some(last) = stroke.iter().rposition(|p| p.1 == index) else {
+            continue;
+        };
+        // The bow ends at the stem. A line that goes on to the right is the
+        // next letter, joined to the B.
+        let rest = &mut stroke[last + 1..];
+        let bow = rest.last().is_some_and(|p| p.0.x < right);
+        if bow && rest.iter().all(|p| p.1 == index + 1) {
+            rest.iter_mut().for_each(|p| p.1 = index);
+        }
+    }
+}
+
 /// Takes the stand-in with the number `index` out of the writing and puts
 /// `letter` in its place. The letters after it move to make room.
 pub(crate) fn replace(
@@ -178,6 +200,9 @@ pub(crate) fn replace(
     give_back(s, index);
     if tail {
         take_tail(s, index);
+    }
+    if matches!(letter, 'ß' | 'ẞ') {
+        take_bow(s, index);
     }
     // Strokes that ran through the stand-in end before it and start again
     // after it.
@@ -847,6 +872,32 @@ mod tests {
             assert_eq!(after.len(), 4, "{after:?}");
             assert!(after.iter().all(|p| p.y <= 0.0));
         }
+    }
+
+    #[test]
+    fn nothing_of_the_b_stays_under_a_sharp_s() {
+        // The network is at the next letter (2) while it ends the lower bow of
+        // the B (1).
+        let points = |all: &[(f64, f64)], i| -> Vec<(Point, usize)> {
+            all.iter().map(|(x, y)| (Point::new(*x, *y), i)).collect()
+        };
+        let stem = points(&[(0.5, -1.0), (0.5, -0.7), (0.5, -0.3), (0.5, 0.0)], 1);
+        let upper = [(0.5, -1.0), (0.8, -0.8), (0.7, -0.6), (0.55, -0.5)];
+        let lower = [(0.8, -0.3), (0.7, -0.05), (0.45, 0.02)];
+        let next = [(1.0, -0.2), (1.2, -0.4), (1.0, -0.3), (1.2, 0.0)];
+        let after = |strokes: Vec<Vec<(Point, usize)>>| -> usize {
+            let mut s = Strokes(strokes);
+            let at = find_letter(&s, 1, None, 0.5);
+            replace(&mut s, 1, &at, 'ß', 0.5, 0.0, &mut Rng::new(1));
+            s.0.iter().flatten().filter(|p| p.1 == 2).count()
+        };
+        let bows = [points(&upper, 1), points(&lower, 2)].concat();
+        let apart = vec![stem.clone(), bows, points(&next, 2)];
+        assert_eq!(after(apart), next.len());
+        // The next letter is joined to the B: it stays whole.
+        let both = [&upper[..], &lower[..2]].concat();
+        let joined = vec![stem, [points(&both, 1), points(&next, 2)].concat()];
+        assert_eq!(after(joined), next.len());
     }
 
     #[test]
