@@ -248,7 +248,7 @@ fn is_loose(stroke: &[Point], others: &[Vec<Point>], cap_height: f64) -> bool {
         return false;
     };
     let gap = (one.x0 - others.x1).max(others.x0 - one.x1);
-    one.height() < 0.65 * cap_height && gap > 0.05 * cap_height
+    one.height() < 0.65 * cap_height.max(others.height()) && gap > 0.05 * cap_height
 }
 
 /// Whether a stroke is only a dot, which no capital has.
@@ -346,6 +346,14 @@ mod tests {
         assert_eq!(all(&[&t, &[line((16.0, -4.0), (18.0, 0.0))]]), 0..2);
         let dot = [line((16.0, 0.0), (16.1, 0.0))];
         assert_eq!(all(&[&t[1..], &dot]), 0..1);
+        // A hand that writes larger this time: its e is small beside its T.
+        let larger = |s: &[Vec<Point>]| -> Vec<Vec<Point>> {
+            let all = s
+                .iter()
+                .map(|s| s.iter().map(|p| (p.to_vec2() * 1.4).to_point()));
+            all.map(Iterator::collect).collect()
+        };
+        assert_eq!(all(&[&larger(&e), &larger(&t)]), 2..4);
     }
 
     #[test]
