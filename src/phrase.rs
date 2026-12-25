@@ -40,6 +40,8 @@ pub(crate) struct Piece {
     pub strokes: Strokes,
     /// Where the reader read each letter; empty when it could not.
     pub read_at: Vec<Point>,
+    /// The feet of the letters around the text, which stand on the same line.
+    pub beside: Vec<Point>,
     /// How well it reads; lower is better.
     pub score: f32,
 }
@@ -61,10 +63,34 @@ pub(crate) fn write(
     let positions = ink.positions(m);
     let read_at = reading.at.get(range.clone()).unwrap_or_default();
     Some(Piece {
-        strokes: cut_out(&positions, &ink, range),
         read_at: read_at.iter().map(|i| positions[*i]).collect(),
+        beside: feet_beside(&positions, &ink, &phrase, &range, m),
+        strokes: cut_out(&positions, &ink, range),
         score: text_score(reading.score, phrase.len(), text.len()),
     })
+}
+
+/// The feet of the letters in `phrase` that are not in `text`. None of them
+/// reaches below the line.
+fn feet_beside(
+    positions: &[Point],
+    ink: &Ink,
+    phrase: &[usize],
+    text: &Range<usize>,
+    m: &Model,
+) -> Vec<Point> {
+    let letters = (0..phrase.len())
+        .filter(|i| !text.contains(i) && m.alphabet()[phrase[*i]].is_ascii_alphabetic());
+    let points = |i: usize| {
+        let all = positions.iter().zip(&ink.points);
+        all.filter(move |(_, p)| p.letter == i).map(|(at, _)| *at)
+    };
+    letters.filter_map(|i| foot(points(i))).collect()
+}
+
+/// The foot of a letter: the middle of its lower edge.
+pub(crate) fn foot(letter: impl IntoIterator<Item = Point>) -> Option<Point> {
+    around(letter).map(|b| Point::new(b.center().x, b.y1))
 }
 
 /// The numbers of the phrase before and after a text; nothing when the model
@@ -106,6 +132,7 @@ pub(crate) fn write_first(
     Some(first.unwrap_or_else(|| Piece {
         strokes: cut_out(&positions, &ink, before.len()..before.len() + 1),
         read_at: Vec::new(),
+        beside: Vec::new(),
         score: f32::INFINITY,
     }))
 }
@@ -166,12 +193,8 @@ fn first_letter(
         .iter()
         .map(|s| positions[s.clone()].to_vec())
         .collect();
-    while next > own + 1 && is_loose(&whole[next - 1], &whole[own..next - 1], cap) {
-        next -= 1;
-    }
-    while next > own + 1 && is_loose(&whole[own], &whole[own + 1..next], cap) {
-        own += 1;
-    }
+    let kept = without_neighbours(&whole[own..next], cap);
+    (own, next) = (own + kept.start, own + kept.end);
     // Read once more without the letters that only helped, as every letter.
     let ranges = strokes[..next].iter().chain(&strokes[rest..]);
     let alone = Ink {
@@ -196,8 +219,22 @@ fn first_letter(
     Some(Piece {
         strokes: Strokes(own.map(|s| s.iter().map(|p| (*p, 0)).collect()).collect()),
         read_at: vec![positions[at[start]]],
+        beside: Vec::new(),
         score: score + f32::from(u8::from(!same_shape(found, wanted))),
     })
+}
+
+/// Which of the strokes around a capital are its own: those at both ends that
+/// belong to the letter before or after are left out.
+fn without_neighbours(strokes: &[Vec<Point>], cap_height: f64) -> Range<usize> {
+    let mut next = strokes.len();
+    while next > 1 && is_loose(&strokes[next - 1], &strokes[..next - 1], cap_height) {
+        next -= 1;
+    }
+    // The end of the word before can be several strokes, such as an `e` in
+    // two parts, that only together stand beside the capital.
+    let loose = |k: &usize| is_loose(&strokes[..*k].concat(), &strokes[*k..next], cap_height);
+    (1..next).rev().find(loose).unwrap_or(0)..next
 }
 
 /// Whether `stroke` is small and stands beside all `others`: it belongs to
@@ -211,7 +248,7 @@ fn is_loose(stroke: &[Point], others: &[Vec<Point>], cap_height: f64) -> bool {
         return false;
     };
     let gap = (one.x0 - others.x1).max(others.x0 - one.x1);
-    one.height() < 0.65 * cap_height && gap > 0.05 * cap_height
+    one.height() < 0.65 * cap_height.max(others.height()) && gap > 0.05 * cap_height
 }
 
 /// Whether a stroke is only a dot, which no capital has.
@@ -286,6 +323,37 @@ mod tests {
         ] {
             assert_eq!(is_loose(&stroke, &stem, 10.0), loose, "{stroke:?}");
         }
+    }
+
+    #[test]
+    fn the_rest_of_the_word_before_is_left_out() {
+        let line = |a: (f64, f64), b: (f64, f64)| vec![Point::from(a), Point::from(b)];
+        let t = [
+            line((10.0, -10.0), (10.0, 0.0)),
+            line((7.0, -10.0), (13.0, -10.0)),
+        ];
+        // The end of the e of "the" in two strokes, one above the other: each
+        // hides that the other one is loose.
+        let e = [
+            line((0.0, -4.0), (2.0, 0.0)),
+            line((1.0, -5.0), (3.0, -5.0)),
+        ];
+        let all = |parts: &[&[Vec<Point>]]| without_neighbours(&parts.concat(), 10.0);
+        assert_eq!(all(&[&e, &t]), 2..4);
+        assert_eq!(all(&[&e[..1], &t]), 1..3);
+        assert_eq!(all(&[&t]), 0..2);
+        // A letter after it goes too, and a dot is never all that is left.
+        assert_eq!(all(&[&t, &[line((16.0, -4.0), (18.0, 0.0))]]), 0..2);
+        let dot = [line((16.0, 0.0), (16.1, 0.0))];
+        assert_eq!(all(&[&t[1..], &dot]), 0..1);
+        // A hand that writes larger this time: its e is small beside its T.
+        let larger = |s: &[Vec<Point>]| -> Vec<Vec<Point>> {
+            let all = s
+                .iter()
+                .map(|s| s.iter().map(|p| (p.to_vec2() * 1.4).to_point()));
+            all.map(Iterator::collect).collect()
+        };
+        assert_eq!(all(&[&larger(&e), &larger(&t)]), 2..4);
     }
 
     #[test]

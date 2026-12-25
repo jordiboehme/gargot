@@ -5,11 +5,12 @@ use std::io::{Cursor, Read};
 
 use zip::ZipArchive;
 
-use crate::model::{Dtype, Header, Model, ModelError};
+use crate::model::{Dtype, Header, MAX_READER_LAYERS, Model, ModelError, fits};
 use crate::pickle::{Id, Node, Pickle};
 
-/// More than any list of tensors needs.
-const MAX_PICKLE_BYTES: u64 = 16 << 20;
+/// Hundreds of times what a list of tensors needs. The values take many
+/// times the memory of their bytes.
+const MAX_PICKLE_BYTES: u64 = 2 << 20;
 
 impl Model {
     /// A model that writes with the network of a Ductus file, such as the
@@ -25,6 +26,7 @@ impl Model {
         if header.alphabet.chars().ne(self.alphabet().iter().copied()) {
             return Err(ModelError::OtherCharacters);
         }
+        writer.check_size(&header, "writer.")?;
         Model::assemble(header, |name, rows, cols| {
             match name.strip_prefix("writer.") {
                 Some(name) => writer.tensor(name, rows, cols),
@@ -36,16 +38,20 @@ impl Model {
     /// The same from two Ductus files, one that writes and one that reads.
     pub fn from_checkpoints(name: &str, writer: &[u8], reader: &[u8]) -> Result<Model, ModelError> {
         let mut writer = Checkpoint::writer(writer)?;
-        let mut reader = Checkpoint::open(reader)?;
+        let mut reader = Checkpoint::reader(reader)?;
         if reader.alphabet()? != writer.alphabet()? {
             return Err(ModelError::OtherCharacters);
         }
-        let layers = (0..).take_while(|n| reader.find(&format!("lstm.weight_ih_l{n}")).is_some());
+        // One more than allowed is enough to refuse it.
+        let layers = (0..=MAX_READER_LAYERS)
+            .take_while(|n| reader.find(&format!("lstm.weight_ih_l{n}")).is_some());
         let header = Header {
             reader_layers: layers.count(),
             reader_hidden: reader.shape("lstm.weight_hh_l0")?[1],
             ..writer.header(name)?
         };
+        writer.check_size(&header, "writer.")?;
+        reader.check_size(&header, "reader.")?;
         Model::assemble(header, |name, rows, cols| match name.split_once('.') {
             Some(("writer", name)) => writer.tensor(name, rows, cols),
             Some((_, name)) => reader.tensor(name, rows, cols),
@@ -78,10 +84,27 @@ impl<'a> Checkpoint<'a> {
     /// A file with a network that writes.
     fn writer(bytes: &'a [u8]) -> Result<Self, ModelError> {
         let file = Self::open(bytes)?;
-        if file.find("lstm1.weight_ih").is_none() && file.find("lstm.weight_ih_l0").is_some() {
+        if !file.writes() && file.reads() {
             return Err(ModelError::ReadsOnly);
         }
         Ok(file)
+    }
+
+    /// A file with a network that reads.
+    fn reader(bytes: &'a [u8]) -> Result<Self, ModelError> {
+        let file = Self::open(bytes)?;
+        if !file.reads() && file.writes() {
+            return Err(ModelError::WritesOnly);
+        }
+        Ok(file)
+    }
+
+    fn writes(&self) -> bool {
+        self.find("lstm1.weight_ih").is_some()
+    }
+
+    fn reads(&self) -> bool {
+        self.find("lstm.weight_ih_l0").is_some()
     }
 
     fn open(bytes: &'a [u8]) -> Result<Self, ModelError> {
@@ -94,11 +117,9 @@ impl<'a> Checkpoint<'a> {
             .file_names()
             .filter_map(Result::ok)
             .find_map(|n| n.strip_suffix("/data.pkl").map(str::to_owned))?;
-        let pickle = entry(
-            &mut archive,
-            &format!("{folder}/data.pkl"),
-            MAX_PICKLE_BYTES,
-        )?;
+        // Packed, a small file could hold a very long one.
+        let most = MAX_PICKLE_BYTES.min(bytes.len() as u64);
+        let pickle = entry(&mut archive, &format!("{folder}/data.pkl"), most)?;
         let values = Pickle::read(&pickle)?;
         let state = values.get(values.root(), "model_state")?;
         Some(Self {
@@ -246,6 +267,20 @@ impl<'a> Checkpoint<'a> {
             .ok_or_else(|| ModelError::Incomplete(name.to_owned()))
     }
 
+    /// Refuses a file whose tensors, those of `header` that start with
+    /// `prefix`, have more bytes than the file: they share their numbers, and
+    /// each would be copied. Ductus does not pack its files, so a real one is
+    /// always larger than its tensors.
+    fn check_size(&self, header: &Header, prefix: &str) -> Result<(), ModelError> {
+        let needed = header.needed()?;
+        // One that is missing is named later.
+        let own = needed.iter().filter_map(|(name, rows, cols)| {
+            let stored = self.find(name.strip_prefix(prefix)?)?;
+            Some((*rows, *cols, stored.dtype))
+        });
+        fits(own, self.bytes)
+    }
+
     fn tensor(&mut self, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>, ModelError> {
         let stored = self
             .find(name)
@@ -315,6 +350,152 @@ mod tests {
         })
     }
 
+    /// A tensor of a made-up file: name, rows, columns and the number of the
+    /// storage it lies in, always at its start.
+    type Made = (String, u32, u32, u32);
+
+    /// A Ductus file with `tensors`, all zeros, and the alphabet of the tiny
+    /// model. Each storage is as large as its largest tensor.
+    fn made_up(tensors: &[Made]) -> Vec<u8> {
+        let text = |s: &str| [b"X", &(s.len() as u32).to_le_bytes()[..], s.as_bytes()].concat();
+        let int = |n: u32| [b"J", &n.to_le_bytes()[..]].concat();
+        let mut pickle = [b"\x80\x02}(", &text("model_state")[..], b"}("].concat();
+        let mut sizes = std::collections::BTreeMap::new();
+        for (name, rows, cols, storage) in tensors {
+            let size = sizes.entry(*storage).or_insert(0);
+            *size = (rows * cols).max(*size);
+            pickle.extend(text(name));
+            pickle.extend(b"ctorch._utils\n_rebuild_tensor_v2\n((");
+            pickle.extend(text("storage"));
+            pickle.extend(b"ctorch\nFloatStorage\n");
+            for part in [text(&storage.to_string()), text("cpu"), int(rows * cols)] {
+                pickle.extend(part);
+            }
+            pickle.extend(b"tQ");
+            pickle.extend(int(0));
+            for (a, b) in [(*rows, *cols), (*cols, 1)] {
+                pickle.extend([&b"("[..], &int(a), &int(b), b"t"].concat());
+            }
+            pickle.extend(b"tR");
+        }
+        pickle.extend([&b"u"[..], &text("char_to_idx"), b"}("].concat());
+        for (i, c) in tiny().alphabet().iter().enumerate() {
+            pickle.extend([text(&c.to_string()), int(i as u32)].concat());
+        }
+        pickle.extend(b"u");
+        for key in ["mean", "std"] {
+            pickle.extend([&text(key)[..], b"(", &int(1), &int(1), b"t"].concat());
+        }
+        pickle.extend(b"u.");
+        let mut to = ZipWriter::new(Cursor::new(Vec::new()));
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        to.start_file("made/data.pkl", stored).unwrap();
+        to.write_all(&pickle).unwrap();
+        for (storage, size) in sizes {
+            to.start_file(format!("made/data/{storage}"), stored)
+                .unwrap();
+            to.write_all(&vec![0; size as usize * 4]).unwrap();
+        }
+        to.finish().unwrap().into_inner()
+    }
+
+    /// The tensors of a network with `layers` that reads, each in a storage of
+    /// its own, or all in one.
+    fn made_up_reader(layers: u32, shared: bool) -> Vec<u8> {
+        const HIDDEN: u32 = 16;
+        let mut all: Vec<Made> = Vec::new();
+        let mut add = |name: String, rows, cols| {
+            let storage = if shared { 0 } else { all.len() as u32 };
+            all.push((name, rows, cols, storage));
+        };
+        for layer in 0..layers {
+            let input = if layer == 0 { 3 } else { 2 * HIDDEN };
+            for end in ["", "_reverse"] {
+                for (part, cols) in [
+                    ("weight_ih", input),
+                    ("weight_hh", HIDDEN),
+                    ("bias_ih", 1),
+                    ("bias_hh", 1),
+                ] {
+                    add(format!("lstm.{part}_l{layer}{end}"), 4 * HIDDEN, cols);
+                }
+            }
+        }
+        add("fc.weight".into(), 6, 2 * HIDDEN);
+        add("fc.bias".into(), 6, 1);
+        made_up(&all)
+    }
+
+    /// The same for the network that writes.
+    fn made_up_writer(shared: bool) -> Vec<u8> {
+        const HIDDEN: u32 = 16;
+        let mut all: Vec<Made> = Vec::new();
+        for (name, rows, cols) in [
+            ("lstm1.weight_ih", 4 * HIDDEN, 8),
+            ("lstm1.weight_hh", 4 * HIDDEN, HIDDEN),
+            ("lstm1.bias_ih", 4 * HIDDEN, 1),
+            ("lstm1.bias_hh", 4 * HIDDEN, 1),
+            ("window_layer.weight", 6, HIDDEN),
+            ("window_layer.bias", 6, 1),
+            ("lstm2.weight_ih", 4 * HIDDEN, 8 + HIDDEN),
+            ("lstm2.weight_hh", 4 * HIDDEN, HIDDEN),
+            ("lstm2.bias_ih", 4 * HIDDEN, 1),
+            ("lstm2.bias_hh", 4 * HIDDEN, 1),
+            ("output_layer.weight", 13, 2 * HIDDEN),
+            ("output_layer.bias", 13, 1),
+        ] {
+            let storage = if shared { 0 } else { all.len() as u32 };
+            all.push((name.into(), rows, cols, storage));
+        }
+        made_up(&all)
+    }
+
+    #[test]
+    fn tensors_that_share_their_numbers_are_refused() {
+        // Each tensor alone fits in the file, all together do not.
+        let reads = |bytes: &[u8]| Model::from_checkpoints("mine", WRITER, bytes).err();
+        assert_eq!(reads(&made_up_reader(16, false)), None);
+        assert_eq!(reads(&made_up_reader(16, true)), Some(ModelError::Damaged));
+        let writes = |bytes: &[u8]| tiny().with_writer("mine", bytes).err();
+        assert_eq!(writes(&made_up_writer(false)), None);
+        assert_eq!(writes(&made_up_writer(true)), Some(ModelError::Damaged));
+        let both = Model::from_checkpoints("mine", &made_up_writer(true), READER).err();
+        assert_eq!(both, Some(ModelError::Damaged));
+    }
+
+    #[test]
+    fn a_reader_with_too_many_layers_is_refused() {
+        for layers in [17, 200] {
+            let found = Model::from_checkpoints("mine", WRITER, &made_up_reader(layers, false));
+            let expected = ModelError::Incomplete("a size is out of range".into());
+            assert_eq!(found.err(), Some(expected), "{layers}");
+        }
+    }
+
+    #[test]
+    fn a_pickle_larger_than_its_file_is_refused() {
+        // Zeros pack well: 100 kB of them in a file of a few kB.
+        let mut to = ZipWriter::new(Cursor::new(Vec::new()));
+        let mut from = ZipArchive::new(Cursor::new(WRITER)).unwrap();
+        for i in 0..from.len() {
+            let mut entry = from.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            if name.ends_with("data.pkl") {
+                // A long text before the rest, dropped at once.
+                let long = [&b"X\xa0\x86\x01\x00"[..], &[0; 100_000], b"0"].concat();
+                data.splice(2..2, long);
+            }
+            to.start_file(name, SimpleFileOptions::default()).unwrap();
+            to.write_all(&data).unwrap();
+        }
+        let packed = to.finish().unwrap().into_inner();
+        assert!(packed.len() < 50_000);
+        let found = tiny().with_writer("mine", &packed).err();
+        assert_eq!(found, Some(ModelError::NotACheckpoint));
+    }
+
     #[test]
     fn two_ductus_files_make_the_model() {
         let m = Model::from_checkpoints("mine", WRITER, READER).unwrap();
@@ -346,6 +527,15 @@ mod tests {
     fn the_wrong_file_is_named() {
         let with = |bytes: &[u8]| tiny().with_writer("mine", bytes).err();
         assert_eq!(with(READER), Some(ModelError::ReadsOnly));
+        let both = |writer: &[u8], reader: &[u8]| {
+            let made = Model::from_checkpoints("mine", writer, reader);
+            made.err()
+        };
+        assert_eq!(both(WRITER, WRITER), Some(ModelError::WritesOnly));
+        assert_eq!(both(READER, READER), Some(ModelError::ReadsOnly));
+        let neither = with_text(READER, b"lstm.weight_ih_l0", b"lstm.weight_ih_x0");
+        let found = both(WRITER, &neither);
+        assert!(matches!(found, Some(ModelError::Incomplete(_))));
         assert_eq!(with(b"%PDF-1.7"), Some(ModelError::NotACheckpoint));
         assert_eq!(with(b""), Some(ModelError::NotACheckpoint));
         let other_zip = edited(WRITER, |name, data| {

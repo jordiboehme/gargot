@@ -18,6 +18,9 @@ const SUM_BYTES: usize = 32;
 const LARGEST_MEASURE: f32 = 1e6;
 const HEIGHTS: std::ops::RangeInclusive<f64> = 1e-3..=1e9;
 
+/// The most layers of the network that reads. The models of Ductus have 3.
+pub(crate) const MAX_READER_LAYERS: usize = 16;
+
 /// Why a model file cannot be used.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
@@ -40,6 +43,9 @@ pub enum ModelError {
     /// The network that reads was given in place of the one that writes.
     #[error("this model only reads handwriting, the one that writes it is needed")]
     ReadsOnly,
+    /// The network that writes was given in place of the one that reads.
+    #[error("this model only writes handwriting, the one that reads it is needed")]
+    WritesOnly,
     /// The two networks do not have the same alphabet.
     #[error("this model knows other characters than the one it should work with")]
     OtherCharacters,
@@ -136,6 +142,9 @@ impl Model {
         let header: Header = serde_json::from_slice(&bytes[12..header_end])
             .map_err(|e| ModelError::Incomplete(e.to_string()))?;
         let body = &bytes[header_end..end];
+        let needed = header.needed()?;
+        let sizes = needed.iter().map(|(_, r, c)| (*r, *c, header.dtype));
+        fits(sizes, body.len() as u64)?;
         let listed = header.clone();
         Model::assemble(header, |name, rows, cols| {
             listed
@@ -155,9 +164,8 @@ impl Model {
         mut find: impl FnMut(&str, usize, usize) -> Result<Vec<f32>, ModelError>,
     ) -> Result<Model, ModelError> {
         let alphabet: Vec<char> = header.alphabet.chars().collect();
-        header.check(&alphabet).map_err(ModelError::Incomplete)?;
         let mut tensors = HashMap::new();
-        for (name, rows, cols) in header.needed(alphabet.len()) {
+        for (name, rows, cols) in header.needed()? {
             let data = find(&name, rows, cols)?;
             if data.iter().any(|v| !v.is_finite()) {
                 return Err(ModelError::Incomplete(format!("{name} has no number")));
@@ -186,7 +194,7 @@ impl Model {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut body = Vec::new();
         let mut tensors = Vec::new();
-        for (name, rows, cols) in self.header.needed(self.alphabet.len()) {
+        for (name, rows, cols) in self.header.tensors(self.alphabet.len()) {
             let offset = body.len();
             body.extend(self.tensor(&name).data.iter().flat_map(|v| v.to_le_bytes()));
             tensors.push(Entry {
@@ -238,9 +246,10 @@ impl Header {
             self.mixtures,
             self.attention,
             self.reader_hidden,
-            self.reader_layers,
         ];
-        if sizes.iter().any(|n| !(1..=4096).contains(n)) {
+        if sizes.iter().any(|n| !(1..=4096).contains(n))
+            || !(1..=MAX_READER_LAYERS).contains(&self.reader_layers)
+        {
             return Err("a size is out of range".into());
         }
         let different: HashSet<&char> = alphabet.iter().collect();
@@ -259,8 +268,16 @@ impl Header {
         Ok(())
     }
 
-    /// Every tensor the networks use, with its rows and columns.
-    fn needed(&self, letters: usize) -> Vec<(String, usize, usize)> {
+    /// Every tensor the networks use, with its rows and columns, when the
+    /// header makes sense.
+    pub(crate) fn needed(&self) -> Result<Vec<(String, usize, usize)>, ModelError> {
+        let alphabet: Vec<char> = self.alphabet.chars().collect();
+        self.check(&alphabet).map_err(ModelError::Incomplete)?;
+        Ok(self.tensors(alphabet.len()))
+    }
+
+    /// The same for a header that was checked and has this many `letters`.
+    fn tensors(&self, letters: usize) -> Vec<(String, usize, usize)> {
         let mut out = Vec::new();
         let mut cell = |prefix: &str, suffix: &str, input: usize, hidden: usize| {
             for (part, cols) in [
@@ -290,6 +307,25 @@ impl Header {
             out.push((format!("{layer}.bias"), rows, 1));
         }
         out
+    }
+}
+
+/// Refuses tensors (rows, columns and kind of number) that together have more
+/// bytes than the `held` ones of their file. Several may name the same bytes,
+/// and each is copied, so a small file could fill the memory.
+pub(crate) fn fits(
+    tensors: impl IntoIterator<Item = (usize, usize, Dtype)>,
+    held: u64,
+) -> Result<(), ModelError> {
+    let sum = tensors
+        .into_iter()
+        .try_fold(0_u64, |sum, (rows, cols, dtype)| {
+            let count = (rows as u64).checked_mul(cols as u64)?;
+            sum.checked_add(count.checked_mul(dtype.size() as u64)?)
+        });
+    match sum {
+        Some(sum) if sum <= held => Ok(()),
+        _ => Err(ModelError::Damaged),
     }
 }
 
@@ -428,6 +464,44 @@ mod tests {
         assert_eq!(name(&missing), "writer.lstm1.weight_ih");
         assert_eq!(name(&misshaped), "writer.lstm1.weight_hh");
         assert_eq!(name(&outside), "writer.lstm1.bias_ih");
+    }
+
+    #[test]
+    fn tensors_that_share_their_numbers_are_refused() {
+        // 16 layers that all lie at the start of the file.
+        let layers = |count: usize| {
+            with_header(|h| {
+                h["reader_layers"] = count.into();
+                let mut header: Header = serde_json::from_value(h.clone()).unwrap();
+                header.tensors.clear();
+                let all = header.tensors(5).into_iter();
+                let tensors = all.map(|(name, rows, cols)| Entry {
+                    name,
+                    shape: vec![rows, cols],
+                    offset: 0,
+                });
+                h["tensors"] = serde_json::to_value(tensors.collect::<Vec<_>>()).unwrap();
+            })
+        };
+        assert_eq!(
+            Model::from_bytes(&layers(16)).err(),
+            Some(ModelError::Damaged)
+        );
+        let too_many = ModelError::Incomplete("a size is out of range".into());
+        assert_eq!(Model::from_bytes(&layers(17)).err(), Some(too_many));
+    }
+
+    #[test]
+    fn the_sum_of_the_tensors_cannot_overflow() {
+        assert_eq!(fits([(2, 3, Dtype::F32), (4, 1, Dtype::F16)], 32), Ok(()));
+        let more = fits([(2, 3, Dtype::F32), (4, 1, Dtype::F16)], 31);
+        assert_eq!(more, Err(ModelError::Damaged));
+        for huge in [
+            [(usize::MAX, usize::MAX, Dtype::F32); 2],
+            [(1 << 31, 1 << 30, Dtype::F32); 2],
+        ] {
+            assert_eq!(fits(huge, u64::MAX), Err(ModelError::Damaged));
+        }
     }
 
     #[test]

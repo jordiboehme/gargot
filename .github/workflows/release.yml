@@ -1,6 +1,7 @@
 # Publishes the crate when a version tag (v0.2.0) is pushed. crates.io trusts
 # this file by its name (Settings, Trusted Publishing), so there is no token
 # to store. The very first version was published by hand, crates.io asks for it.
+# Then it makes the release on GitHub from release-notes/<tag>.md.
 name: Release
 
 on:
@@ -36,6 +37,10 @@ jobs:
           version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "the tag is $GITHUB_REF_NAME, the crate is $version"; exit 1; }
 
+      # Before the publish: a version on crates.io can't be taken back.
+      - name: The version has its release notes
+        run: python3 tools/release_notes.py
+
       - name: cargo test
         run: cargo test --locked
 
@@ -47,3 +52,21 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --locked
+
+  # A job of its own: when it fails, run only this one again.
+  notes:
+    name: notes
+    needs: publish
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Make the release on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "release-notes/$GITHUB_REF_NAME.md" --latest
