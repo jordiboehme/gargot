@@ -43,6 +43,9 @@ pub enum ModelError {
     /// The network that reads was given in place of the one that writes.
     #[error("this model only reads handwriting, the one that writes it is needed")]
     ReadsOnly,
+    /// The network that writes was given in place of the one that reads.
+    #[error("this model only writes handwriting, the one that reads it is needed")]
+    WritesOnly,
     /// The two networks do not have the same alphabet.
     #[error("this model knows other characters than the one it should work with")]
     OtherCharacters,

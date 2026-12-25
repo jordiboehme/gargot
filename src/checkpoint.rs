@@ -38,7 +38,7 @@ impl Model {
     /// The same from two Ductus files, one that writes and one that reads.
     pub fn from_checkpoints(name: &str, writer: &[u8], reader: &[u8]) -> Result<Model, ModelError> {
         let mut writer = Checkpoint::writer(writer)?;
-        let mut reader = Checkpoint::open(reader)?;
+        let mut reader = Checkpoint::reader(reader)?;
         if reader.alphabet()? != writer.alphabet()? {
             return Err(ModelError::OtherCharacters);
         }
@@ -84,10 +84,27 @@ impl<'a> Checkpoint<'a> {
     /// A file with a network that writes.
     fn writer(bytes: &'a [u8]) -> Result<Self, ModelError> {
         let file = Self::open(bytes)?;
-        if file.find("lstm1.weight_ih").is_none() && file.find("lstm.weight_ih_l0").is_some() {
+        if !file.writes() && file.reads() {
             return Err(ModelError::ReadsOnly);
         }
         Ok(file)
+    }
+
+    /// A file with a network that reads.
+    fn reader(bytes: &'a [u8]) -> Result<Self, ModelError> {
+        let file = Self::open(bytes)?;
+        if !file.reads() && file.writes() {
+            return Err(ModelError::WritesOnly);
+        }
+        Ok(file)
+    }
+
+    fn writes(&self) -> bool {
+        self.find("lstm1.weight_ih").is_some()
+    }
+
+    fn reads(&self) -> bool {
+        self.find("lstm.weight_ih_l0").is_some()
     }
 
     fn open(bytes: &'a [u8]) -> Result<Self, ModelError> {
@@ -510,6 +527,15 @@ mod tests {
     fn the_wrong_file_is_named() {
         let with = |bytes: &[u8]| tiny().with_writer("mine", bytes).err();
         assert_eq!(with(READER), Some(ModelError::ReadsOnly));
+        let both = |writer: &[u8], reader: &[u8]| {
+            let made = Model::from_checkpoints("mine", writer, reader);
+            made.err()
+        };
+        assert_eq!(both(WRITER, WRITER), Some(ModelError::WritesOnly));
+        assert_eq!(both(READER, READER), Some(ModelError::ReadsOnly));
+        let neither = with_text(READER, b"lstm.weight_ih_l0", b"lstm.weight_ih_x0");
+        let found = both(WRITER, &neither);
+        assert!(matches!(found, Some(ModelError::Incomplete(_))));
         assert_eq!(with(b"%PDF-1.7"), Some(ModelError::NotACheckpoint));
         assert_eq!(with(b""), Some(ModelError::NotACheckpoint));
         let other_zip = edited(WRITER, |name, data| {
