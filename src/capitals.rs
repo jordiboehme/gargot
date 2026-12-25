@@ -149,4 +149,20 @@ mod tests {
         }
         assert!(weak.is_empty(), "{weak:?}");
     }
+
+    #[test]
+    #[ignore = "needs the real model"]
+    fn a_capital_has_no_ink_of_the_word_before() {
+        let (m, _) = real_model();
+        // These tries kept the end of the e of "the" that is before them.
+        for (letter, seed) in [('M', 288), ('T', 462)] {
+            let stop = AtomicBool::new(false);
+            let cap = m.header().cap_height;
+            let (strokes, _) = write_capital(&m, letter, cap, 1.3, seed, &stop).unwrap();
+            let width = around(strokes.0.iter().flatten().map(|p| p.0))
+                .unwrap()
+                .width();
+            assert!(width < 1.4, "{letter}: {width}");
+        }
+    }
 }

@@ -193,12 +193,8 @@ fn first_letter(
         .iter()
         .map(|s| positions[s.clone()].to_vec())
         .collect();
-    while next > own + 1 && is_loose(&whole[next - 1], &whole[own..next - 1], cap) {
-        next -= 1;
-    }
-    while next > own + 1 && is_loose(&whole[own], &whole[own + 1..next], cap) {
-        own += 1;
-    }
+    let kept = without_neighbours(&whole[own..next], cap);
+    (own, next) = (own + kept.start, own + kept.end);
     // Read once more without the letters that only helped, as every letter.
     let ranges = strokes[..next].iter().chain(&strokes[rest..]);
     let alone = Ink {
@@ -226,6 +222,19 @@ fn first_letter(
         beside: Vec::new(),
         score: score + f32::from(u8::from(!same_shape(found, wanted))),
     })
+}
+
+/// Which of the strokes around a capital are its own: those at both ends that
+/// belong to the letter before or after are left out.
+fn without_neighbours(strokes: &[Vec<Point>], cap_height: f64) -> Range<usize> {
+    let mut next = strokes.len();
+    while next > 1 && is_loose(&strokes[next - 1], &strokes[..next - 1], cap_height) {
+        next -= 1;
+    }
+    // The end of the word before can be several strokes, such as an `e` in
+    // two parts, that only together stand beside the capital.
+    let loose = |k: &usize| is_loose(&strokes[..*k].concat(), &strokes[*k..next], cap_height);
+    (1..next).rev().find(loose).unwrap_or(0)..next
 }
 
 /// Whether `stroke` is small and stands beside all `others`: it belongs to
@@ -314,6 +323,29 @@ mod tests {
         ] {
             assert_eq!(is_loose(&stroke, &stem, 10.0), loose, "{stroke:?}");
         }
+    }
+
+    #[test]
+    fn the_rest_of_the_word_before_is_left_out() {
+        let line = |a: (f64, f64), b: (f64, f64)| vec![Point::from(a), Point::from(b)];
+        let t = [
+            line((10.0, -10.0), (10.0, 0.0)),
+            line((7.0, -10.0), (13.0, -10.0)),
+        ];
+        // The end of the e of "the" in two strokes, one above the other: each
+        // hides that the other one is loose.
+        let e = [
+            line((0.0, -4.0), (2.0, 0.0)),
+            line((1.0, -5.0), (3.0, -5.0)),
+        ];
+        let all = |parts: &[&[Vec<Point>]]| without_neighbours(&parts.concat(), 10.0);
+        assert_eq!(all(&[&e, &t]), 2..4);
+        assert_eq!(all(&[&e[..1], &t]), 1..3);
+        assert_eq!(all(&[&t]), 0..2);
+        // A letter after it goes too, and a dot is never all that is left.
+        assert_eq!(all(&[&t, &[line((16.0, -4.0), (18.0, 0.0))]]), 0..2);
+        let dot = [line((16.0, 0.0), (16.1, 0.0))];
+        assert_eq!(all(&[&t[1..], &dot]), 0..1);
     }
 
     #[test]
