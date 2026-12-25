@@ -40,6 +40,8 @@ pub(crate) struct Piece {
     pub strokes: Strokes,
     /// Where the reader read each letter; empty when it could not.
     pub read_at: Vec<Point>,
+    /// The feet of the letters around the text, which stand on the same line.
+    pub beside: Vec<Point>,
     /// How well it reads; lower is better.
     pub score: f32,
 }
@@ -61,10 +63,34 @@ pub(crate) fn write(
     let positions = ink.positions(m);
     let read_at = reading.at.get(range.clone()).unwrap_or_default();
     Some(Piece {
-        strokes: cut_out(&positions, &ink, range),
         read_at: read_at.iter().map(|i| positions[*i]).collect(),
+        beside: feet_beside(&positions, &ink, &phrase, &range, m),
+        strokes: cut_out(&positions, &ink, range),
         score: text_score(reading.score, phrase.len(), text.len()),
     })
+}
+
+/// The feet of the letters in `phrase` that are not in `text`. None of them
+/// reaches below the line.
+fn feet_beside(
+    positions: &[Point],
+    ink: &Ink,
+    phrase: &[usize],
+    text: &Range<usize>,
+    m: &Model,
+) -> Vec<Point> {
+    let letters = (0..phrase.len())
+        .filter(|i| !text.contains(i) && m.alphabet()[phrase[*i]].is_ascii_alphabetic());
+    let points = |i: usize| {
+        let all = positions.iter().zip(&ink.points);
+        all.filter(move |(_, p)| p.letter == i).map(|(at, _)| *at)
+    };
+    letters.filter_map(|i| foot(points(i))).collect()
+}
+
+/// The foot of a letter: the middle of its lower edge.
+pub(crate) fn foot(letter: impl IntoIterator<Item = Point>) -> Option<Point> {
+    around(letter).map(|b| Point::new(b.center().x, b.y1))
 }
 
 /// The numbers of the phrase before and after a text; nothing when the model
@@ -106,6 +132,7 @@ pub(crate) fn write_first(
     Some(first.unwrap_or_else(|| Piece {
         strokes: cut_out(&positions, &ink, before.len()..before.len() + 1),
         read_at: Vec::new(),
+        beside: Vec::new(),
         score: f32::INFINITY,
     }))
 }
@@ -196,6 +223,7 @@ fn first_letter(
     Some(Piece {
         strokes: Strokes(own.map(|s| s.iter().map(|p| (*p, 0)).collect()).collect()),
         read_at: vec![positions[at[start]]],
+        beside: Vec::new(),
         score: score + f32::from(u8::from(!same_shape(found, wanted))),
     })
 }

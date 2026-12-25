@@ -12,7 +12,7 @@ use crate::letters::{Extra, Part, clean, how, marked, parts};
 use crate::marks::{Letter, add_mark, around, find_letter, remove_dots};
 use crate::model::Model;
 use crate::net::Rng;
-use crate::phrase::{self, Strokes};
+use crate::phrase::{self, Strokes, foot};
 use crate::reader::PASS;
 use crate::signs::{replace, sign};
 
@@ -36,6 +36,9 @@ const BLOCK: f64 = 0.16;
 
 /// A steeper line through the letters' feet is not a slope of the writing.
 const STEEPEST: f64 = 0.15;
+
+/// A foot this far below the line of the letters around it is a tail.
+const TAIL: f64 = 0.2;
 
 /// A written line.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -505,7 +508,8 @@ fn try_part(
     let mut piece = phrase::write(m, &text, bias, seed, cancel)?;
     let size = Affine::scale(1.0 / cap_height(m));
     piece.strokes.map(size);
-    let to = baseline(&piece.strokes, letters);
+    let beside: Vec<Point> = piece.beside.iter().map(|p| size * *p).collect();
+    let to = baseline(&piece.strokes, letters, &beside);
     piece.strokes.map(to);
     let read_at = |i: usize| piece.read_at.get(i).map(|p| to * (size * *p));
     let find = |i: usize| find_letter(&piece.strokes, i, read_at(i), x_height(m));
@@ -591,22 +595,31 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 /// What brings the feet of the letters to y = 0: a shear along the line
-/// through them and a move.
-fn baseline(s: &Strokes, text: &[char]) -> Affine {
+/// through them and a move. `beside` are the feet of the letters the text was
+/// written between: they tell a foot from a tail.
+fn baseline(s: &Strokes, text: &[char], beside: &[Point]) -> Affine {
     let stands = |c: &char| c.is_ascii_alphanumeric() && !"gjpqyQ".contains(*c);
-    let boxes: Vec<Rect> = text
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| stands(c))
-        .filter_map(|(i, _)| {
-            let all = s.0.iter().flatten();
-            around(all.filter(|p| p.1 == i).map(|p| p.0))
-        })
-        .collect();
-    let feet: Vec<Point> = boxes
-        .iter()
-        .map(|b| Point::new(b.center().x, b.y1))
-        .collect();
+    let of = |i: usize| {
+        let all = s.0.iter().flatten();
+        foot(all.filter(|p| p.1 == i).map(|p| p.0))
+    };
+    let feet = text.iter().enumerate().filter(|(_, c)| stands(c));
+    let mut feet: Vec<Point> = feet.filter_map(|(i, _)| of(i)).collect();
+    // The network is ahead of the pen, so the tail of a y can count as the o
+    // after it. In a short word that would be the foot of the word.
+    let line = line_through(beside);
+    if let Some((slope, height)) = line {
+        feet.retain(|p| p.y - (height + slope * p.x) < TAIL);
+    }
+    let (slope, height) = line_through(&feet).or(line).unwrap_or_else(|| {
+        let ink = around(s.0.iter().flatten().map(|p| p.0));
+        (0.0, ink.map_or(0.0, |b| b.y1))
+    });
+    Affine::new([1.0, -slope, 0.0, 1.0, 0.0, -height])
+}
+
+/// The slope of the line through `feet` and its height at x = 0.
+fn line_through(feet: &[Point]) -> Option<(f64, f64)> {
     // The middle of the slopes between all pairs: a letter whose tail went
     // to its neighbour does not tilt it.
     let mut slopes = Vec::new();
@@ -619,12 +632,8 @@ fn baseline(s: &Strokes, text: &[char]) -> Affine {
     let slope = Some(median(slopes))
         .filter(|s| s.abs() <= STEEPEST)
         .unwrap_or(0.0);
-    let height = if feet.is_empty() {
-        around(s.0.iter().flatten().map(|p| p.0)).map_or(0.0, |b| b.y1)
-    } else {
-        median(feet.iter().map(|p| p.y - slope * p.x).collect())
-    };
-    Affine::new([1.0, -slope, 0.0, 1.0, 0.0, -height])
+    let heights: Vec<f64> = feet.iter().map(|p| p.y - slope * p.x).collect();
+    (!heights.is_empty()).then(|| (slope, median(heights)))
 }
 
 /// How far the writing leans to the right per height: the middle of its
@@ -952,21 +961,46 @@ mod tests {
     #[test]
     fn a_slope_is_taken_out() {
         let text: Vec<char> = "abcdef".chars().collect();
-        let to = baseline(&row(0.1), &text);
+        let to = baseline(&row(0.1), &text, &[]);
         for stroke in row(0.1).0 {
             assert!((to * stroke[1].0).y.abs() < 1e-9);
         }
         // Too steep to be the writing: only moved.
-        let to = baseline(&row(0.3), &text);
+        let to = baseline(&row(0.3), &text, &[]);
         assert_eq!(to.as_coeffs()[1], 0.0);
         // A descender does not pull it down.
         let mut s = row(0.0);
         s.0[2][1].0.y += 0.5;
-        let to = baseline(&s, &"abgdef".chars().collect::<Vec<_>>());
+        let to = baseline(&s, &"abgdef".chars().collect::<Vec<_>>(), &[]);
         assert!((to * s.0[0][1].0).y.abs() < 1e-9 && to.as_coeffs()[1].abs() < 1e-9);
         // Few letters, or none that count.
-        assert!(baseline(&row(0.1), &['g', 'g']).is_finite());
-        assert!(baseline(&Strokes::default(), &[]).is_finite());
+        assert!(baseline(&row(0.1), &['g', 'g'], &[]).is_finite());
+        assert!(baseline(&Strokes::default(), &[], &[]).is_finite());
+    }
+
+    #[test]
+    fn a_tail_does_not_raise_a_short_word() {
+        // `beside` stands on 3.0 as the row does; it says where the line is.
+        let beside: Vec<Point> = [-4.0, -3.0, -2.0, -1.0, 4.0, 5.0, 6.0]
+            .map(|x| Point::new(x, 3.0))
+            .to_vec();
+        // The network was at the o while it still made the tail of the y.
+        let mut s = row(0.0);
+        s.0.truncate(3);
+        s.0[0][1].0.y += 0.6;
+        s.0[1].insert(0, (Point::new(0.1, 3.6), 1));
+        let u = |to: Affine| (to * s.0[2][1].0).y;
+        let to = baseline(&s, &['y', 'o', 'u'], &beside);
+        assert!(u(to).abs() < 1e-9, "{}", u(to));
+        // No letter that stands: the line of the others counts.
+        s.0.truncate(1);
+        let to = baseline(&s, &['y'], &beside);
+        assert!((to * Point::new(0.0, 3.0)).y.abs() < 1e-9);
+        // A word a little lower than its neighbours still stands on its own feet.
+        let mut s = row(0.0);
+        s.map(Affine::translate((0.0, 0.1)));
+        let to = baseline(&s, &"abcdef".chars().collect::<Vec<_>>(), &beside);
+        assert!((to * s.0[0][1].0).y.abs() < 1e-9);
     }
 
     #[test]
@@ -1056,6 +1090,22 @@ mod tests {
             let middle = |v: &[f64]| median(v.to_vec());
             let (a, b) = (middle(&feet[..third]), middle(&feet[2 * third..]));
             assert!((a - b).abs() < 0.15 && a.abs() < 0.15, "{a} {b}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the real model"]
+    fn a_short_word_stands_on_the_line() {
+        let (m, _) = real_model();
+        // The top of a small letter says where the word is, whatever its feet.
+        for (word, small) in [("you!", 2), ("yes", 2), ("eggs", 3), ("gut", 1)] {
+            for seed in 0..6 {
+                for (_, w) in real(&m, word, seed) {
+                    let top = of(&w, small).unwrap().y0;
+                    let off = top + x_height(&m);
+                    assert!(off.abs() < 0.3, "{word} {seed}: {off}");
+                }
+            }
         }
     }
 }
