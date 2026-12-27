@@ -1,7 +1,7 @@
 //! Which lines have the right text: the reader scores the ink of each line
 //! against its own text and against wrong ones.
 
-use super::sample::{Prepared, Scale, prepare};
+use super::sample::{Prepared, Scale, prepare_all};
 use super::{Sample, Skip, TrainError};
 use crate::control::{Control, Stage};
 use crate::measure::WORDS;
@@ -203,7 +203,7 @@ impl Model {
         samples: &[Sample],
         control: &Control,
     ) -> Result<Vec<Judgement>, TrainError> {
-        let prepared: Vec<_> = samples.iter().map(|s| prepare(self, s)).collect();
+        let prepared = prepare_all(self, samples);
         let lines: Vec<&Prepared> = prepared.iter().flatten().collect();
         // The unit of the strokes is unknown, so not the scale of the model.
         let scale = Scale::of(&lines);
@@ -229,6 +229,7 @@ mod tests {
     use crate::line::Options;
     use crate::reader::read_as;
     use crate::testing::{real_model, tiny};
+    use crate::train::sample::prepare;
 
     fn sample(text: &str, points: usize) -> Sample {
         let at = |i: usize| [i as f64, (i % 7) as f64];
@@ -400,6 +401,23 @@ mod tests {
         assert_eq!(found[0], skip(Skip::TooShort));
         assert_eq!(found[2], skip(Skip::NoInk));
         assert!(found[1].score.is_finite());
+    }
+
+    #[test]
+    fn a_line_that_jumps_changes_nothing_for_the_others() {
+        let text = |i: usize| ["abca", "cab.", "bbbbbb", "a.a.a"][i % 4];
+        let samples: Vec<Sample> = (0..60).map(|i| sample(text(i), 40 + i)).collect();
+        let alone = judge(&samples);
+        for far in [3e4, 1e5, 1e20] {
+            let mut bad = Sample {
+                checked: true,
+                ..sample("abab abab", 90)
+            };
+            bad.strokes[0][89][0] = far;
+            let mut found = judge(&[&samples[..30], &[bad], &samples[30..]].concat());
+            assert_eq!(found.remove(30).verdict, Verdict::Skip(Skip::Jumps));
+            assert_eq!(found, alone, "{far}");
+        }
     }
 
     #[test]

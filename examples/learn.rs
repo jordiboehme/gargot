@@ -238,7 +238,7 @@ fn reason(skip: &Skip) -> String {
     match skip {
         // Its own message names the letters.
         Skip::UnknownLetters(_) => "the text has letters the model does not know".into(),
-        Skip::TooShort | Skip::NoInk | Skip::TooLong => skip.to_string(),
+        Skip::TooShort | Skip::NoInk | Skip::TooLong | Skip::Jumps => skip.to_string(),
         _ => "another reason".into(),
     }
 }

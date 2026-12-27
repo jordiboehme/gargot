@@ -6,7 +6,7 @@ use std::collections::hash_map::Entry;
 
 use super::course::{Kept, Network, READER, WRITER, train};
 use super::judge::{Judgement, Limits, judge_lines};
-use super::sample::{Line, Prepared, Scale, prepare};
+use super::sample::{Line, Prepared, Scale, prepare_all};
 use super::weights::Weights;
 use super::writer::Reward;
 use super::{Sample, TrainError, Verdict, reader};
@@ -134,7 +134,7 @@ fn learn_with(
     look: &Look,
     measure: impl FnOnce(Model, &Run) -> Result<(Model, Readable), TrainError>,
 ) -> Result<Learned, TrainError> {
-    let prepared = without_copies(samples.iter().filter_map(|s| prepare(base, s).ok()));
+    let prepared = without_copies(prepare_all(base, samples).into_iter().flatten());
     let mut run = Run::new(options, control, prepared.len());
 
     let (good, unsure) = judge(base, &prepared, look, &mut run)?;
@@ -495,6 +495,7 @@ mod tests {
     use crate::line::Options;
     use crate::measure::WORDS;
     use crate::testing::{real_model, tiny};
+    use crate::train::sample::prepare;
     use crate::train::testing::{late_points, wavy_line};
     use crate::train::writer;
 
@@ -684,6 +685,24 @@ mod tests {
         let options = LearnOptions::default().threads(2);
         let found = tiny().learn("mine", &samples, &options, &Control::new());
         assert_eq!(found.err(), Some(TrainError::NoGain));
+    }
+
+    /// Not even a person who checked it makes it a line to learn from.
+    #[test]
+    fn a_line_that_jumps_changes_nothing_in_what_is_learned() {
+        let options = LearnOptions::default().threads(2);
+        let samples = good(60);
+        let alone = learn(&samples, &options);
+        for (point, far) in [(30, 1e5), (59, 3e4)] {
+            let mut samples = samples.clone();
+            let mut bad = good(61).remove(60);
+            assert!(bad.checked);
+            bad.strokes[0][point][0] = far;
+            samples.insert(20, bad);
+            let found = learn(&samples, &options);
+            assert_eq!(found.report, alone.report);
+            assert!(found.model.to_bytes() == alone.model.to_bytes());
+        }
     }
 
     #[test]

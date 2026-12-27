@@ -10,6 +10,13 @@ const FEWEST_LETTERS: usize = 4;
 /// The most points a sample has after thinning.
 const MOST_POINTS: usize = 2600;
 
+/// A line jumps when its steps are more than so many times as large as those of
+/// the line in the middle. People mix writing of very different sizes, and a
+/// pen that goes back from the end of a long line for a dot makes its steps
+/// several times larger, too. A point that is wrong makes them hundreds of
+/// times larger.
+const JUMP: f64 = 20.0;
+
 /// One line that a person wrote by hand, and what it says.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
@@ -21,7 +28,8 @@ pub struct Sample {
     /// Whether the text is known to be right: a person confirmed it, or
     /// copied it from a practice page. Such a line is learned from even when
     /// the reader is not sure or likes another text better. Only ink that
-    /// cannot hold the text is still dropped.
+    /// cannot hold the text is still dropped, and strokes that jump are
+    /// skipped, see [`Skip::Jumps`].
     pub checked: bool,
 }
 
@@ -42,6 +50,11 @@ pub enum Skip {
     /// The ink still has more than 2600 points after thinning.
     #[error("the ink has more than {MOST_POINTS} points")]
     TooLong,
+    /// Some points are far away from the others: the steps of the pen are more
+    /// than 20 times as large as in most of the samples. Most often one point
+    /// is wrong. This is also so when the sample is [checked](Sample::checked).
+    #[error("the strokes jump much farther than those of the other samples")]
+    Jumps,
 }
 
 /// A sample as the networks take it.
@@ -55,6 +68,52 @@ pub(crate) struct Prepared {
     pub points: Vec<[f32; 3]>,
     /// As in the sample.
     pub checked: bool,
+}
+
+/// Prepares all `samples` for the model `m`, in their order. Lines whose steps
+/// are far too large are skipped: a single one would spoil the [`Scale`] of all.
+pub(crate) fn prepare_all(m: &Model, samples: &[Sample]) -> Vec<Result<Prepared, Skip>> {
+    let mut all: Vec<_> = samples.iter().map(|s| prepare(m, s)).collect();
+    let sizes: Vec<[f64; 2]> = all.iter().flatten().map(size).collect();
+    let most = largest(&sizes);
+    for line in &mut all {
+        let jumps = |line: &Prepared| {
+            let size = size(line);
+            size[0] > most[0] || size[1] > most[1]
+        };
+        if line.as_ref().is_ok_and(jumps) {
+            *line = Err(Skip::Jumps);
+        }
+    }
+    all
+}
+
+/// How large the steps x and y of a line are: the root of the mean of their
+/// squares, so both their mean and their deviation make it larger.
+fn size(line: &Prepared) -> [f64; 2] {
+    let count = line.points.len().max(1) as f64;
+    [0, 1].map(|k| {
+        let squares = line.points.iter().map(|p| f64::from(p[k]).powi(2));
+        (squares.sum::<f64>() / count).sqrt()
+    })
+}
+
+/// The largest size x and y of a line that does not jump. It comes from the
+/// line in the middle, which a few wrong lines hardly change.
+fn largest(sizes: &[[f64; 2]]) -> [f64; 2] {
+    let middle = [0, 1].map(|k| {
+        let mut all: Vec<f64> = sizes.iter().map(|size| size[k]).collect();
+        all.sort_by(f64::total_cmp);
+        // Of two in the middle the smaller one: too large is what is wrong.
+        let place = all.len().saturating_sub(1) / 2;
+        all.get(place).copied().unwrap_or(0.0)
+    });
+    // Most lines are flat: then the other axis says what is usual.
+    [0, 1].map(|k| match middle[k] {
+        0.0 if middle[1 - k] > 0.0 => JUMP * middle[1 - k],
+        0.0 => f64::INFINITY,
+        size => JUMP * size,
+    })
 }
 
 /// Cleans the text and thins the ink of `s` for the model `m`.
@@ -366,6 +425,102 @@ mod tests {
                 assert!((a - b).abs() <= 1e-4, "{unit}: {a} {b}");
             }
         }
+    }
+
+    /// Wavy lines of 100 points, each this many times larger.
+    fn of_sizes(sizes: impl IntoIterator<Item = f64>) -> Vec<Sample> {
+        let line = |size: f64| {
+            let grow = |p: [f64; 2]| p.map(|v| v * size);
+            sample("abca", vec![wave(0, 100).into_iter().map(grow).collect()])
+        };
+        sizes.into_iter().map(line).collect()
+    }
+
+    const NONE: [usize; 0] = [];
+
+    /// The samples that are skipped, all for the same reason.
+    fn that_jump(samples: &[Sample]) -> Vec<usize> {
+        let all = prepare_all(&tiny(), samples).into_iter().enumerate();
+        let skip = |(i, line): (usize, Result<Prepared, Skip>)| Some((i, line.err()?));
+        let (places, why): (Vec<_>, Vec<_>) = all.filter_map(skip).unzip();
+        assert!(why.iter().all(|skip| *skip == Skip::Jumps), "{why:?}");
+        places
+    }
+
+    #[test]
+    fn a_line_that_jumps_is_skipped() {
+        for far in [3e4, 1e5, 1e20, -1e5] {
+            for (point, axis) in [(99, 0), (99, 1), (50, 0), (0, 1)] {
+                for checked in [false, true] {
+                    let mut samples = of_sizes([1.0; 61]);
+                    samples[7].strokes[0][point][axis] = far;
+                    samples[7].checked = checked;
+                    assert_eq!(that_jump(&samples), [7], "{far} {point} {axis}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn several_lines_that_jump_are_skipped() {
+        let mut samples = of_sizes([1.0; 70]);
+        let bad: Vec<usize> = (0..70).step_by(7).collect();
+        for i in &bad {
+            samples[*i].strokes[0][99][0] = 1e5;
+        }
+        assert_eq!(that_jump(&samples), bad);
+        // Of two lines the larger one is wrong.
+        assert_eq!(that_jump(&samples[..2]), [0]);
+    }
+
+    #[test]
+    fn writing_of_other_sizes_stays() {
+        // Most lines of size 1, others up to 5 times larger and smaller.
+        let sizes = [1.0, 5.0, 1.0, 0.2, 1.0, 0.04, 1.0, 3.0, 1.0];
+        assert_eq!(that_jump(&of_sizes(sizes)), NONE);
+        // As many small as large ones.
+        assert_eq!(that_jump(&of_sizes([1.0, 5.0, 1.0, 5.0])), NONE);
+        assert_eq!(that_jump(&of_sizes([3.0; 9])), NONE);
+        assert_eq!(that_jump(&of_sizes([7e6])), NONE);
+        assert_eq!(that_jump(&[]), NONE);
+    }
+
+    /// Pens that only went to the right, but in one line.
+    #[test]
+    fn flat_lines_do_not_make_the_others_jump() {
+        let flat = || {
+            sample(
+                "abca",
+                vec![(0..100).map(|i| [f64::from(i), 0.0]).collect()],
+            )
+        };
+        let mut samples = vec![flat(); 9];
+        samples[4] = of_sizes([1.0]).remove(0);
+        assert_eq!(that_jump(&samples), NONE);
+        samples[4].strokes[0][50][1] = 1e5;
+        assert_eq!(that_jump(&samples), [4]);
+    }
+
+    /// Without a line that jumps the scale has the numbers it always had.
+    #[test]
+    fn the_scale_of_good_lines_is_the_same_to_the_last_bit() {
+        let samples = of_sizes([1.0, 0.7, 5.0, 1.3, 0.2]);
+        let m = tiny();
+        let alone: Vec<Prepared> = samples.iter().map(|s| prepare(&m, s).unwrap()).collect();
+        let all: Vec<Prepared> = prepare_all(&m, &samples)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let bits = |lines: &[Prepared]| {
+            let scale = Scale::of(&lines.iter().collect::<Vec<_>>());
+            [scale.mean, scale.std].map(|v| v.map(f32::to_bits))
+        };
+        assert_eq!(bits(&all), bits(&alone));
+        // As written down before lines were skipped.
+        assert_eq!(
+            bits(&all),
+            [[1070584352, 1015437637], [1071376137, 1085833300]]
+        );
     }
 
     #[test]
