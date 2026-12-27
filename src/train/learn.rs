@@ -119,8 +119,9 @@ impl Model {
     /// get better. When no round has half of the words, the best of all is
     /// kept. Either one has to be better than this model.
     ///
-    /// It takes minutes and uses many cores; `control` tells another thread
-    /// how far it is, and stops it.
+    /// It takes minutes on a fast computer, and can take hours on an old one or
+    /// with one thread. It uses many cores, and about 1 to 1.5 GB of memory for
+    /// 1000 lines. `control` tells another thread how far it is, and stops it.
     pub fn learn(
         &self,
         name: &str,

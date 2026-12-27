@@ -1,13 +1,15 @@
 //! Which lines have the right text: the reader scores the ink of each line
 //! against its own text and against wrong ones.
 
+use std::sync::atomic::AtomicBool;
+
 use super::sample::{Prepared, Scale, prepare_all};
 use super::{LearnOptions, Sample, Skip, TrainError};
 use crate::control::{Control, Stage};
 use crate::measure::WORDS;
 use crate::model::Model;
 use crate::phrase::numbers;
-use crate::reader::{log_probs, score};
+use crate::reader::{log_probs, score_until};
 use crate::rounds::in_parallel;
 use crate::writer::{Ink, InkPoint};
 
@@ -39,7 +41,8 @@ pub struct Judgement {
     /// hold the text, and for a skipped sample.
     pub score: f32,
     /// The lowest loss per letter among the wrong texts. Infinite when there
-    /// was none, and for a skipped sample.
+    /// was none, for a skipped sample, and when the text has more letters than
+    /// the ink has points.
     pub wrong: f32,
     /// What to do with the sample.
     pub verdict: Verdict,
@@ -81,18 +84,31 @@ impl Limits {
 /// long, one beginning with each word.
 fn fillers(length: usize, words: &[Vec<usize>], space: &[usize]) -> Vec<Vec<usize>> {
     let longest = words.iter().map(Vec::len).max().unwrap_or(0);
-    let off = |text: &Vec<usize>| text.len().abs_diff(length);
+    // In place: a copy for each word would take time with the square of the
+    // length.
+    let add = |text: &mut Vec<usize>, word: &[usize]| {
+        #[cfg(test)]
+        tests::count_work(space.len() + word.len());
+        text.extend(space);
+        text.extend(word);
+    };
     let one = |first: usize| {
-        let join = |text: &[usize], word: &[usize]| [text, space, word].concat();
         let mut text = words[first].clone();
         let mut next = words.iter().cycle().skip(first + 1);
         // As long as even the longest word stays short of the length.
         while text.len() + space.len() + longest < length {
-            text = join(&text, next.next()?);
+            add(&mut text, next.next()?);
         }
         // The last word is the one that comes nearest, if any does.
-        let longer = words.iter().map(|word| join(&text, word));
-        std::iter::once(text.clone()).chain(longer).min_by_key(off)
+        let off = |word: &Option<&Vec<usize>>| {
+            let more = word.map_or(0, |word| space.len() + word.len());
+            (text.len() + more).abs_diff(length)
+        };
+        let any = std::iter::once(None).chain(words.iter().map(Some));
+        if let Some(word) = any.min_by_key(off)? {
+            add(&mut text, word);
+        }
+        Some(text)
     };
     (0..words.len()).filter_map(one).collect()
 }
@@ -115,6 +131,39 @@ fn wrong_texts<'a>(
         }
     }
     wrong
+}
+
+/// The score of the text of a line and the best one of the wrong texts, which
+/// come from `others` and from `words`. `None` when `stop` was set meanwhile.
+fn judge_line(
+    line: &Prepared,
+    log_probs: &[Vec<f32>],
+    others: &[&[usize]],
+    words: &[Vec<usize>],
+    space: &[usize],
+    stop: &AtomicBool,
+) -> Option<(f32, f32)> {
+    let right = &line.text[..];
+    // Each letter needs a point of its own. A text can be very long.
+    let fits = |text: &[usize]| text.len() <= log_probs.len();
+    let read = |text: &[usize]| {
+        if !fits(text) {
+            return Some(f32::INFINITY);
+        }
+        #[cfg(test)]
+        tests::count_work(text.len() * log_probs.len());
+        score_until(log_probs, text, stop)
+    };
+    if !fits(right) {
+        return Some((f32::INFINITY, f32::INFINITY));
+    }
+    let own = read(right)?;
+    let fillers = fillers(right.len(), words, space);
+    let fillers: Vec<&[usize]> = fillers.iter().map(Vec::as_slice).collect();
+    let wrong = wrong_texts(right, others, &fillers);
+    let mut scores = wrong.into_iter().map(read);
+    let wrong = scores.try_fold(f32::INFINITY, |best, score| Some(best.min(score?)))?;
+    Some((own, wrong))
 }
 
 /// The line as the reader takes it, with its steps on `scale`.
@@ -160,19 +209,8 @@ pub(crate) fn judge_lines(
         let inks: Vec<&Ink> = inks.iter().collect();
         let all = log_probs(m, &inks, &stage.control.stop)?;
         let judge = |(line, log_probs): (&&Prepared, Vec<Vec<f32>>)| {
-            let right = &line.text[..];
-            // Reading a long line against many texts takes a while.
-            let read = |text: &[usize]| {
-                let go_on = !stage.control.is_cancelled();
-                go_on.then(|| score(&log_probs, text))
-            };
-            let own = read(right)?;
-            let fillers = fillers(right.len(), &words, &space);
-            let fillers: Vec<&[usize]> = fillers.iter().map(Vec::as_slice).collect();
-            let wrong = wrong_texts(right, &texts, &fillers)
-                .into_iter()
-                .map(read)
-                .try_fold(f32::INFINITY, |best, score| Some(best.min(score?)))?;
+            let stop = &stage.control.stop;
+            let (own, wrong) = judge_line(line, &log_probs, &texts, &words, &space, stop)?;
             stage.add(1);
             Some(Judgement {
                 score: own,
@@ -245,9 +283,19 @@ impl Model {
 mod tests {
     use super::*;
     use crate::line::Options;
-    use crate::reader::read_as;
+    use crate::reader::{read_as, score};
     use crate::testing::{real_model, tiny};
     use crate::train::sample::prepare;
+    use crate::train::testing::points_until_finished;
+
+    thread_local! {
+        /// How many letters were copied, or read at a point.
+        static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn count_work(more: usize) {
+        WORK.set(WORK.get() + more);
+    }
 
     fn sample(text: &str, points: usize) -> Sample {
         let at = |i: usize| [i as f64, (i % 7) as f64];
@@ -438,6 +486,61 @@ mod tests {
             assert_eq!(found.remove(30).verdict, Verdict::Skip(Skip::Jumps));
             assert_eq!(found, alone, "{far}");
         }
+    }
+
+    /// Counted and not timed. Making the texts it is compared with would copy
+    /// far more letters than the line has.
+    #[test]
+    fn a_text_too_long_for_its_points_makes_no_work() {
+        let m = tiny();
+        let long = "abcab ".repeat(20_000);
+        let samples = [sample(&long, 60), sample("cab.", 60)];
+        let lines: Vec<_> = samples.iter().map(|s| prepare(&m, s).unwrap()).collect();
+        let lines: Vec<&Prepared> = lines.iter().collect();
+        let scale = Scale::of(&lines);
+        let control = Control::new();
+        let judge = |i: usize| {
+            let line = lines[i];
+            let ink = ink(line, &scale);
+            let log_probs = log_probs(&m, &[&ink], &control.stop).unwrap().remove(0);
+            let texts: Vec<&[usize]> = lines.iter().map(|line| &line.text[..]).collect();
+            let words = [vec![1, 2, 3], vec![3, 2]];
+            WORK.set(0);
+            let found = judge_line(line, &log_probs, &texts, &words, &[0], &control.stop);
+            (found.unwrap(), WORK.get())
+        };
+        assert_eq!(judge(0), ((f32::INFINITY, f32::INFINITY), 0));
+        // The other line is not read against the long text either.
+        let ((own, wrong), work) = judge(1);
+        assert!(own.is_finite() && wrong.is_finite());
+        assert!(work < 100_000, "{work}");
+    }
+
+    #[test]
+    fn fillers_grow_with_the_length_and_not_with_its_square() {
+        let (words, space) = some_words();
+        let work = |length| {
+            WORK.set(0);
+            fillers(length, &words, &space);
+            WORK.get()
+        };
+        let (short, long) = (work(200), work(2000));
+        assert!(short > 0 && long <= 11 * short, "{short} {long}");
+    }
+
+    /// 99 letters for 100 points: it just fits.
+    #[test]
+    fn reading_a_long_text_can_be_stopped_at_every_point() {
+        let m = tiny();
+        let line = prepare(&m, &sample("abca", 100)).unwrap();
+        let ink = ink(&line, &Scale::of(&[&line]));
+        let never = Control::new().stop;
+        let log_probs = log_probs(&m, &[&ink], &never).unwrap().remove(0);
+        let text = [1, 2, 3].repeat(33);
+        let read = |stop: &AtomicBool| score_until(&log_probs, &text, stop).map(drop);
+        assert_eq!(points_until_finished(read), log_probs.len());
+        let whole = score_until(&log_probs, &text, &never).unwrap();
+        assert_eq!(whole, score(&log_probs, &text));
     }
 
     #[test]

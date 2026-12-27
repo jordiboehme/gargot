@@ -30,8 +30,11 @@
 //!   lines were used, which samples were left out and why, and how many test
 //!   words can be read. The old model stays as it is.
 //!
-//! It takes minutes. Everything stays on the computer: this crate sends
-//! nothing anywhere.
+//! It takes minutes on a fast computer, and can take hours on an old one or
+//! with one thread. For 1000 lines it needs about 1 to 1.5 GB of memory.
+//! Everything stays on the computer: this crate sends nothing anywhere. The
+//! message of `train::Skip::UnknownLetters` shows letters of a text, so do not
+//! log it when the texts are private.
 //!
 //! Two things to know before:
 //!

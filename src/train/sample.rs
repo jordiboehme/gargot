@@ -1,5 +1,7 @@
 //! One line of a person's writing, made ready to learn from.
 
+use std::collections::HashSet;
+
 use crate::letters::clean;
 use crate::model::Model;
 
@@ -69,7 +71,9 @@ impl std::fmt::Debug for Sample {
 #[derive(Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Skip {
-    /// The model does not know these letters, each once.
+    /// The model does not know these letters, each once. The message shows them,
+    /// and they are from the text: do not log it when the texts are private.
+    /// `{:?}` leaves them out.
     #[error("the model does not know these letters: {0}")]
     UnknownLetters(String),
     /// The text has fewer than 4 letters.
@@ -199,10 +203,11 @@ pub(crate) fn prepare(m: &Model, s: &Sample) -> Result<Prepared, Skip> {
 fn numbers(m: &Model, line: &str) -> Result<Vec<usize>, Skip> {
     let mut numbers = Vec::new();
     let mut unknown = String::new();
+    let mut seen = HashSet::new();
     for c in line.chars() {
         match m.alphabet().iter().position(|a| *a == c) {
             Some(number) => numbers.push(number),
-            None if !unknown.contains(c) => unknown.push(c),
+            None if seen.insert(c) => unknown.push(c),
             None => {}
         }
     }

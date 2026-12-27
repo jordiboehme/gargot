@@ -191,9 +191,25 @@ pub(crate) fn sources(lattice: &[usize], i: usize) -> impl Iterator<Item = usize
 
 /// The CTC loss of `text`, per letter.
 pub(crate) fn score(log_probs: &[Vec<f32>], text: &[usize]) -> f32 {
+    let never = AtomicBool::new(false);
+    score_until(log_probs, text, &never).expect("nobody cancels")
+}
+
+/// The same, or `None` when `cancel` was set meanwhile. A long text at many
+/// points takes a while.
+pub(crate) fn score_until(
+    log_probs: &[Vec<f32>],
+    text: &[usize],
+    cancel: &AtomicBool,
+) -> Option<f32> {
     let lattice = lattice(text);
     let mut now = vec![f32::NEG_INFINITY; lattice.len()];
     for (t, p) in log_probs.iter().enumerate() {
+        #[cfg(all(test, feature = "train"))]
+        crate::train::testing::count_point(cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         now = (0..lattice.len())
             .map(|i| {
                 let before = if t == 0 {
@@ -209,7 +225,7 @@ pub(crate) fn score(log_probs: &[Vec<f32>], text: &[usize]) -> f32 {
     }
     let end = now.iter().rev().take(2).copied();
     let score = -end.fold(f32::NEG_INFINITY, log_add) / text.len().max(1) as f32;
-    if score.is_nan() { f32::INFINITY } else { score }
+    Some(if score.is_nan() { f32::INFINITY } else { score })
 }
 
 /// Where the most likely reading of `text` has each letter: the point at

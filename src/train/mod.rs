@@ -9,7 +9,7 @@ mod practice;
 mod reader;
 mod sample;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 mod weights;
 mod writer;
 
