@@ -35,7 +35,9 @@ pub enum TrainError {
     },
     /// The model writes this hand no better than before. This is also so when
     /// all lines have the same text: a text cannot be learned and also be the
-    /// check of the learning.
+    /// check of the learning. And it is so when the model got better only in
+    /// rounds in which less than half of the test words could be read, while
+    /// others had half.
     #[error("the model did not get better at this handwriting")]
     NoGain,
     /// The learned model writes, but too few of its letters can be read to

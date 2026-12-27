@@ -175,7 +175,7 @@ fn what_to_do(e: &TrainError) -> String {
             "Add more lines, or set \"checked\" to true where the text is surely right"
         }
         TrainError::NoGain => {
-            "Check that every text belongs to its strokes and that the texts differ, or add more lines"
+            "Check that every text belongs to its strokes and that the texts differ, or add more lines that are written clearly"
         }
         TrainError::Unreadable => "Add more lines that are written clearly",
         TrainError::Damaged => {

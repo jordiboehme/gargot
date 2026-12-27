@@ -87,7 +87,8 @@ pub struct Report {
     /// model got better at writing readable instead.
     pub after: f64,
     /// How many of its test words can be read. These are other tries than those
-    /// that chose the round, so it can be a little less than half.
+    /// that chose the round, so it can be a little less than half. It can be
+    /// much less when no round had half of the words.
     pub readable: Readable,
 }
 
@@ -98,10 +99,12 @@ impl Model {
     ///
     /// The longer it learns, the closer the writing comes to the hand and the
     /// less of it can be read. So after every round the new model writes 160
-    /// test words. It keeps the round that comes closest to the hand while at
-    /// least half of the words can be read. The learning ends after two rounds
-    /// in a row with less than half, or when it does not get better. When no
-    /// round has half of the words, the closest one is kept.
+    /// test words. It keeps the best of the rounds in which at least half of
+    /// the words can be read. The best is the closest to the hand, where it
+    /// also counts a little how well the writing can be read. The learning
+    /// ends after two rounds in a row with less than half, or when it does not
+    /// get better. When no round has half of the words, the best of all is
+    /// kept. Either one has to be better than this model.
     ///
     /// It takes minutes and uses many cores; `control` tells another thread
     /// how far it is, and stops it.
@@ -252,7 +255,7 @@ fn judge_again(
 
 /// Step 4: a try can be read when it reads as well as this person's own lines.
 /// Only the reader says so, so it is known before the writer learns.
-fn set_limit(m: Model, held: &[Line], run: &Run) -> Result<Model, TrainError> {
+fn set_limit(m: Model, held: &[Line], run: &Run) -> Result<Limited, TrainError> {
     let w = Weights::of(&m, Network::Reader.name());
     let stage = run.stage(Step::Limit, held.len());
     let score = |i: usize| {
@@ -264,14 +267,18 @@ fn set_limit(m: Model, held: &[Line], run: &Run) -> Result<Model, TrainError> {
     let scores: Option<Vec<f32>> = scores.into_iter().collect();
     let limit = limit(scores.ok_or(TrainError::Cancelled)?);
     stage.finish();
-    Ok(m.with_pass(limit))
+    Ok(Limited(m.with_pass(limit)))
 }
+
+/// A model with the limit of this person. Only `set_limit` makes one, so the
+/// writer cannot learn before the limit is known.
+struct Limited(Model);
 
 /// Step 5: the model whose writer has learned the hand, and how that went. The
 /// reader of `m` says how well its writing can be read, which counts as much as
 /// `reading` says, and the limit of `m` which words can be read.
 fn learn_to_write(
-    m: &Model,
+    Limited(m): &Limited,
     lines: &Lines,
     reading: f32,
     run: &Run,
@@ -380,8 +387,9 @@ impl<'a> Run<'a> {
 /// How long it takes to judge a line, to learn to read it once, to find its
 /// score for the limit and to write a word. Measured with the Ductus model
 /// and 120 lines: the writer learned from a line in about 150 ms, with the
-/// reward for readable writing, and the 160 words after a round took nearly as
-/// long as the round. The average of the weights takes no time worth counting,
+/// reward for readable writing. A word took 0.6 of that in the rounds of the
+/// writer and 0.25 in an earlier check at the end, both on a busy computer;
+/// 0.5 lies between them. The average of the weights takes no time worth counting,
 /// but gets better so evenly that nearly all rounds were needed in the test
 /// `it_learns_another_hand`.
 const JUDGE_TIME: f64 = 0.4;
@@ -828,7 +836,7 @@ mod tests {
         lines.add(on_scale(&Scale::of(&prepared), &prepared), 1);
         let control = Control::new();
         let run = Run::new(&LearnOptions::default().threads(2), &control, 50);
-        let go = |m: &Model, reading| {
+        let go = |m: &Limited, reading| {
             let (m, kept) = learn_to_write(m, &lines, reading, &run).unwrap();
             let reward = Reward::new(&m, reading);
             let held: Vec<&Line> = lines.held.iter().collect();
@@ -841,6 +849,7 @@ mod tests {
             w.0.into_values().flat_map(|t| t.data).collect::<Vec<_>>()
         };
         assert!(Reward::new(&m, 0.0).is_none());
+        let (m, other) = (Limited(m), Limited(other));
         assert!(go(&m, 0.0) == go(&other, 0.0));
         assert!(go(&m, 3.0) != go(&other, 3.0));
     }

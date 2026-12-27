@@ -285,6 +285,8 @@ pub(crate) struct Kept<W> {
     /// The loss of the weights at the start, and of these.
     pub(crate) before: Loss,
     pub(crate) after: Loss,
+    /// How many words can be read with these. Nobody counts them at the start.
+    readable: Option<Readable>,
     /// How many rounds there were.
     pub(crate) rounds: usize,
 }
@@ -308,12 +310,9 @@ struct Judged {
     readable: Option<Readable>,
 }
 
-impl Judged {
-    /// Whether enough can be read. Never so when the loss is not finite.
-    fn is_readable(&self) -> bool {
-        let enough = |r: Readable| r.passed * READABLE_ONE_OF >= r.tries;
-        self.loss.whole.is_finite() && self.readable.is_some_and(enough)
-    }
+/// Whether enough words can be read.
+fn is_enough(readable: Option<Readable>) -> bool {
+    readable.is_some_and(|r| r.passed * READABLE_ONE_OF >= r.tries)
 }
 
 /// Goes through the rounds of a course, each of which gives weights and how
@@ -334,31 +333,31 @@ fn keep_best<W>(
         weights: start,
         before,
         after: before,
+        readable: None,
         rounds: 0,
     };
     let mut best = 0;
-    // Whether enough can be read in the kept round, and how many of the last
-    // rounds in a row had too little.
-    let mut kept_readable = false;
+    // How many of the last rounds in a row had too few words.
     let mut low = 0;
     while kept.rounds < course.rounds
         && kept.rounds < best + course.patience
-        && !(kept_readable && low >= LOW_ROUNDS)
+        && !(is_enough(kept.readable) && low >= LOW_ROUNDS)
     {
         let (weights, found) = round(kept.rounds)?;
         kept.rounds += 1;
         let loss = found.loss.or_infinite();
-        let readable = found.is_readable();
-        low = if readable { 0 } else { low + 1 };
-        let better = if readable == kept_readable {
+        // Without a loss it never wins, whatever can be read.
+        let enough = loss.whole.is_finite() && is_enough(found.readable);
+        low = if enough { 0 } else { low + 1 };
+        let better = if enough == is_enough(kept.readable) {
             loss.whole < kept.after.whole
         } else {
-            readable
+            enough
         };
         if better {
             best = kept.rounds;
-            kept_readable = readable;
             kept.after = loss;
+            kept.readable = found.readable;
             kept.weights = weights;
         }
     }
@@ -644,6 +643,43 @@ mod tests {
         assert_eq!(with_words(&rounds), (5, 2));
     }
 
+    #[test]
+    fn the_words_are_written_with_the_average_and_not_with_the_last_weights() {
+        let lines = wavy(20);
+        let [last, average] = by_hand(WRITER_ALONE, &lines, 1.0 / 12.0);
+        let control = Control::new();
+        let run = Run::new(&LearnOptions::default().threads(2), &control, 50);
+        let count = |w: &Weights, limit| {
+            let stage = Control::new();
+            let m = tiny_with(" mix.", limit);
+            let found = WRITER_ALONE.readable(w, &m, 2, &stage.whole(MOST_WORDS));
+            found.unwrap().unwrap().passed
+        };
+        // The two limits around the best word of the average. The best one of
+        // the last weights is not between them, so one limit tells them apart.
+        let (mut below, mut above) = (0.0_f32, 1e6_f32);
+        while below.next_up() < above {
+            let middle = below.midpoint(above);
+            if count(&average, middle) == 0 {
+                below = middle;
+            } else {
+                above = middle;
+            }
+        }
+        let differ = |limit: &f32| count(&average, *limit) != count(&last, *limit);
+        let limit = [below, above].into_iter().find(differ).unwrap();
+
+        let once = Course {
+            rounds: 1,
+            ..WRITER
+        };
+        let m = tiny_with(" mix.", limit);
+        let kept = go_through(&once, WRITER_ALONE, &m, &lines, &run).unwrap();
+        assert_eq!(kept.rounds, 1);
+        let found = kept.readable.map(|found| found.passed);
+        assert_eq!(found, Some(count(&average, limit)));
+    }
+
     /// The tiny model can write one of the words, "mix", once in each round
     /// of words.
     #[test]
@@ -721,6 +757,7 @@ mod tests {
             weights,
             before: plain(2.0),
             after: plain(after),
+            readable: None,
             rounds: 3,
         };
         assert!(
