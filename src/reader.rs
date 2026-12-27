@@ -1,6 +1,8 @@
 //! The network that reads: it reads a try back, says how well the words can
 //! be read, and where in the ink it read each letter.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::model::Model;
 use crate::net::{Cell, Linear};
 use crate::writer::Ink;
@@ -20,8 +22,13 @@ pub(crate) struct Reading {
 }
 
 /// Reads each try: ink, and the text it should say (numbers of the
-/// alphabet). A try reads the same whatever is read beside it.
-pub(crate) fn read_many(m: &Model, tries: &[(&Ink, &[usize])]) -> Vec<Reading> {
+/// alphabet). A try reads the same whatever is read beside it. `None` when
+/// `cancel` was set meanwhile.
+pub(crate) fn read_many(
+    m: &Model,
+    tries: &[(&Ink, &[usize])],
+    cancel: &AtomicBool,
+) -> Option<Vec<Reading>> {
     let inks: Vec<&Ink> = tries.iter().map(|t| t.0).collect();
     let judge = |(log_probs, (_, text)): (Vec<Vec<f32>>, &(&Ink, &[usize]))| match (
         score(&log_probs, text),
@@ -33,23 +40,27 @@ pub(crate) fn read_many(m: &Model, tries: &[(&Ink, &[usize])]) -> Vec<Reading> {
             at: Vec::new(),
         },
     };
-    log_probs(m, &inks)
-        .into_iter()
-        .zip(tries)
-        .map(judge)
-        .collect()
+    let all = log_probs(m, &inks, cancel)?;
+    Some(all.into_iter().zip(tries).map(judge).collect())
 }
 
 /// Reads one try.
 #[cfg(test)]
 pub(crate) fn read(m: &Model, ink: &Ink, text: &[usize]) -> Reading {
-    read_many(m, &[(ink, text)]).swap_remove(0)
+    let all = read_many(m, &[(ink, text)], &AtomicBool::new(false));
+    all.expect("nobody cancels").swap_remove(0)
 }
 
 /// How well `ink` reads as each of the `texts`; lower is better.
-pub(crate) fn read_as(m: &Model, ink: &Ink, texts: &[Vec<usize>]) -> Vec<f32> {
-    let log_probs = log_probs(m, &[ink]);
-    texts.iter().map(|t| score(&log_probs[0], t)).collect()
+/// `None` when `cancel` was set meanwhile.
+pub(crate) fn read_as(
+    m: &Model,
+    ink: &Ink,
+    texts: &[Vec<usize>],
+    cancel: &AtomicBool,
+) -> Option<Vec<f32>> {
+    let log_probs = log_probs(m, &[ink], cancel)?;
+    Some(texts.iter().map(|t| score(&log_probs[0], t)).collect())
 }
 
 /// What the network gets of a try: its steps without their size.
@@ -71,8 +82,9 @@ fn input(ink: &Ink) -> Vec<f32> {
 }
 
 /// For every point of each ink the log probability of each class: 0 is "no
-/// letter here", then the letters of the alphabet.
-fn log_probs(m: &Model, inks: &[&Ink]) -> Vec<Vec<Vec<f32>>> {
+/// letter here", then the letters of the alphabet. `None` when `cancel` was
+/// set meanwhile.
+fn log_probs(m: &Model, inks: &[&Ink], cancel: &AtomicBool) -> Option<Vec<Vec<Vec<f32>>>> {
     // The longest first: those that still go on are always the first rows.
     let mut order: Vec<usize> = (0..inks.len()).collect();
     order.sort_by_key(|i| std::cmp::Reverse(inks[*i].points.len()));
@@ -87,6 +99,9 @@ fn log_probs(m: &Model, inks: &[&Ink]) -> Vec<Vec<Vec<f32>>> {
         for (side, cell) in cells.iter().enumerate() {
             let mut state = cell.start(inks.len());
             for step in 0..lengths.first().copied().unwrap_or(0) {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
                 let rows = lengths.partition_point(|n| *n > step);
                 state.truncate(rows, size);
                 // The second cell goes from the end of each ink to its start.
@@ -120,7 +135,7 @@ fn log_probs(m: &Model, inks: &[&Ink]) -> Vec<Vec<Vec<f32>>> {
             .map(|v| log_softmax(v.to_vec()))
             .collect();
     }
-    found
+    Some(found)
 }
 
 fn log_softmax(mut v: Vec<f32>) -> Vec<f32> {
@@ -245,7 +260,9 @@ mod tests {
     fn the_tiny_reader_matches_pytorch() {
         let (m, r) = (tiny(), tiny_reference());
         let ink = ink(&r.steps);
-        let found = log_probs(&m, &[&ink]).swap_remove(0);
+        let found = log_probs(&m, &[&ink], &AtomicBool::new(false))
+            .unwrap()
+            .swap_remove(0);
         assert_eq!(found.len(), r.log_probs.len());
         for (a, b) in found.iter().flatten().zip(r.log_probs.iter().flatten()) {
             assert!((a - b).abs() < 1e-4, "{a} {b}");
@@ -261,12 +278,21 @@ mod tests {
         let inks = [20, 50, 0, 3, 50].map(|n| ink(&r.steps[50 - n..]));
         let texts: [&[usize]; 5] = [&[1, 2], &r.text, &[1], &[2], &[3, 3]];
         let tries: Vec<_> = inks.iter().zip(texts).collect();
-        let together = read_many(&m, &tries);
+        let together = read_many(&m, &tries, &AtomicBool::new(false)).unwrap();
         assert_eq!(together.len(), 5);
         for ((ink, text), found) in tries.iter().zip(&together) {
             assert_eq!(*found, read(&m, ink, text), "{text:?}");
         }
         assert!(together[1].score.is_finite());
+    }
+
+    #[test]
+    fn cancel_stops_the_reading() {
+        let (m, r) = (tiny(), tiny_reference());
+        let ink = ink(&r.steps);
+        let set = AtomicBool::new(true);
+        assert_eq!(read_many(&m, &[(&ink, &r.text)], &set), None);
+        assert_eq!(read_as(&m, &ink, &[vec![1]], &set), None);
     }
 
     #[test]

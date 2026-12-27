@@ -270,6 +270,18 @@ mod tests {
     }
 
     #[test]
+    fn every_round_counts() {
+        let control = Control::new();
+        let write = |part: usize, seeds: &[u64]| {
+            let expected = number(part, seeds[0]) as f64 / TRIES as f64;
+            assert_eq!(control.progress(), expected);
+            Some(vec![0.0; seeds.len()])
+        };
+        in_rounds(&parts(&[4]), 1, &control, &|_| false, &write).unwrap();
+        assert_eq!(control.progress(), 1.0);
+    }
+
+    #[test]
     fn one_thread_stays_one_thread() {
         assert_eq!(busiest(&[4, 4, 2], 1), (1, 4));
         assert!(busiest(&[4, 4, 2], 3).0 <= 3);

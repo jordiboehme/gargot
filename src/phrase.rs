@@ -95,11 +95,12 @@ fn write_framed(
     let phrases: Vec<Vec<usize>> = phrases.collect();
     let each: Vec<&[usize]> = phrases.iter().map(Vec::as_slice).collect();
     let inks = writer::write_many(m, &each, bias, seeds, cancel)?;
+    // Without any text neither network looks at it.
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
     let tries: Vec<(&Ink, &[usize])> = inks.iter().zip(each).collect();
-    let readings = read_many(m, &tries);
+    let readings = read_many(m, &tries, cancel)?;
     let all = phrases.into_iter().zip(inks).zip(readings);
     let framed = all.map(|((phrase, ink), reading)| Framed {
         phrase,
@@ -175,7 +176,7 @@ pub(crate) fn write_first_many(
         } = all;
         let score = text_score(reading.score, phrase.len(), text.len());
         let positions = ink.positions(m);
-        let first = first_letter(m, &ink, &positions, &reading.at, text, score);
+        let first = first_letter(m, &ink, &positions, &reading.at, text, score, cancel);
         first.unwrap_or_else(|| Piece {
             strokes: cut_out(&positions, &ink, start..start + 1),
             read_at: Vec::new(),
@@ -183,7 +184,9 @@ pub(crate) fn write_first_many(
             score: f32::INFINITY,
         })
     });
-    Some(pieces.collect())
+    let pieces = pieces.collect();
+    // `first_letter` finds nothing either when it was stopped.
+    (!cancel.load(Ordering::Relaxed)).then_some(pieces)
 }
 
 /// The first letter of the word `text`. The pen lifts after a
@@ -196,6 +199,7 @@ fn first_letter(
     at: &[usize],
     text: &[usize],
     score: f32,
+    cancel: &AtomicBool,
 ) -> Option<Piece> {
     let (before, after) = frame(m);
     let start = before.len();
@@ -258,7 +262,7 @@ fn first_letter(
         .iter()
         .map(|l| [&before, &[*l][..], &after].concat())
         .collect();
-    let scores = read_as(m, &alone, &phrases);
+    let scores = read_as(m, &alone, &phrases, cancel)?;
     let best = letters
         .iter()
         .zip(&scores)
