@@ -77,6 +77,14 @@ impl Panels {
         }
     }
 
+    /// The numbers of the matrix, row by row.
+    pub(crate) fn numbers(&self) -> Vec<f32> {
+        let number = |o: usize, i: usize| self.data[o / WIDE * self.cols + i][o % WIDE];
+        (0..self.outputs)
+            .flat_map(|o| (0..self.cols).map(move |i| number(o, i)))
+            .collect()
+    }
+
     /// Adds the matrix times each of the `rows` vectors in `x` to the same
     /// row of `y`. A row gets the same numbers whatever is beside it.
     pub(crate) fn add_product(&self, rows: usize, x: &[f32], y: &mut [f32]) {
@@ -306,6 +314,23 @@ mod tests {
     #[test]
     fn a_processor_without_vectors_still_works() {
         gives_the_product(Way::Plain);
+    }
+
+    #[test]
+    fn the_numbers_come_back_in_their_order() {
+        for (outputs, cols) in [(1, 1), (15, 3), (16, 1), (17, 3), (40, 33)] {
+            let (w, _, _) = case(outputs, cols, 1);
+            assert_eq!(Panels::new(&w).numbers(), w.data, "{outputs} {cols}");
+        }
+    }
+
+    /// The machines of the CI all know them. Else nobody would see that the
+    /// slow way runs, or that the fast one was never tested.
+    #[test]
+    fn the_ci_tests_the_fast_way() {
+        if std::env::var_os("GARGOT_FAST").is_some() {
+            assert_ne!(Way::best(), Way::Plain);
+        }
     }
 
     #[test]

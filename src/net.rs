@@ -2,25 +2,25 @@
 //! rows at once, and the random numbers.
 
 use crate::kernel::Panels;
-use crate::model::{Model, Tensor};
+use crate::model::Model;
 
 /// A layer `weight * x + bias`.
 pub(crate) struct Linear<'a> {
     weight: &'a Panels,
-    bias: &'a Tensor,
+    bias: &'a [f32],
 }
 
 impl<'a> Linear<'a> {
     pub(crate) fn new(m: &'a Model, name: &str) -> Self {
         Self {
-            weight: m.panels(&format!("{name}.weight")),
-            bias: m.tensor(&format!("{name}.bias")),
+            weight: m.weight(&format!("{name}.weight")),
+            bias: m.bias(&format!("{name}.bias")),
         }
     }
 
     /// The layer for each of the `rows` in `x`, row after row.
     pub(crate) fn run(&self, rows: usize, x: &[f32]) -> Vec<f32> {
-        let mut y = self.bias.data.repeat(rows);
+        let mut y = self.bias.repeat(rows);
         self.weight.add_product(rows, x, &mut y);
         y
     }
@@ -64,11 +64,11 @@ impl<'a> Cell<'a> {
     /// The cell whose tensors are `{prefix}.weight_ih{suffix}` and so on.
     pub(crate) fn new(m: &'a Model, prefix: &str, suffix: &str) -> Self {
         let name = |part: &str| format!("{prefix}.{part}{suffix}");
-        let (a, b) = (m.tensor(&name("bias_ih")), m.tensor(&name("bias_hh")));
+        let (a, b) = (m.bias(&name("bias_ih")), m.bias(&name("bias_hh")));
         Self {
-            input: m.panels(&name("weight_ih")),
-            memory: m.panels(&name("weight_hh")),
-            bias: a.data.iter().zip(&b.data).map(|(a, b)| a + b).collect(),
+            input: m.weight(&name("weight_ih")),
+            memory: m.weight(&name("weight_hh")),
+            bias: a.iter().zip(b).map(|(a, b)| a + b).collect(),
         }
     }
 
