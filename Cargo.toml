@@ -16,6 +16,8 @@ include = ["/src/**", "/examples/write.rs", "/README.md", "/LICENSE"]
 # What the example `sheet` needs to look inside. Not part of the API: it can
 # change in any release.
 tools = []
+# Learning from a person's own pen strokes.
+train = []
 
 # As low as they work: programs that use this crate pin their own versions.
 [dependencies]

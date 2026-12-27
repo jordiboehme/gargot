@@ -43,6 +43,8 @@ mod testing;
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub mod tools;
+#[cfg(feature = "train")]
+pub mod train;
 mod writer;
 
 pub use control::Control;
