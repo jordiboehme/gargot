@@ -21,6 +21,11 @@ const LIFT_WEIGHT: f32 = 8.0;
 /// The rate falls to this share of the first one.
 const LAST_RATE: f64 = 0.1;
 
+/// About how many of the last rounds are in the average of the writer. Its last
+/// weights write much better or worse from one round to the next, though the
+/// loss hardly changes. Their average is steady.
+const AVERAGE_ROUNDS: usize = 6;
+
 /// How a network learns.
 pub(crate) struct Course {
     /// How many times it sees all lines at most.
@@ -31,6 +36,18 @@ pub(crate) struct Course {
     rate: f64,
     /// The longest gradient.
     limit: f32,
+    /// About how many rounds are in the average of the weights, which is what
+    /// is judged and kept. Without it that is the last weights.
+    average: Option<usize>,
+}
+
+impl Course {
+    /// How far the kept weights go to the last ones after each step, when a
+    /// round has so many `steps`.
+    fn share(&self, steps: usize) -> f32 {
+        let window = self.average.map_or(1, |rounds| rounds * steps);
+        1.0 / window.max(1) as f32
+    }
 }
 
 pub(crate) const READER: Course = Course {
@@ -39,12 +56,14 @@ pub(crate) const READER: Course = Course {
     patience: 6,
     rate: 4e-4,
     limit: 5.0,
+    average: None,
 };
 pub(crate) const WRITER: Course = Course {
     rounds: 30,
     patience: 3,
     rate: 2e-4,
     limit: 10.0,
+    average: Some(AVERAGE_ROUNDS),
 };
 
 #[derive(Clone, Copy)]
@@ -72,11 +91,19 @@ impl Network<'_> {
         }
     }
 
-    /// How it learns, its step and what mixes its lines.
-    fn plan(self) -> (Course, Step, u64) {
+    /// How it learns.
+    fn course(self) -> Course {
         match self {
-            Network::Reader => (READER, Step::Reader, MIX_READER),
-            Network::Writer(_) => (WRITER, Step::Writer, MIX_WRITER),
+            Network::Reader => READER,
+            Network::Writer(_) => WRITER,
+        }
+    }
+
+    /// Its step and what mixes its lines.
+    fn plan(self) -> (Step, u64) {
+        match self {
+            Network::Reader => (Step::Reader, MIX_READER),
+            Network::Writer(_) => (Step::Writer, MIX_WRITER),
         }
     }
 
@@ -134,33 +161,49 @@ pub(crate) fn train(
     lines: &Lines,
     run: &Run,
 ) -> Result<Kept<Weights>, TrainError> {
-    let (course, of, mix) = network.plan();
+    go_through(&network.course(), network, m, lines, run)
+}
+
+fn go_through(
+    course: &Course,
+    network: Network,
+    m: &Model,
+    lines: &Lines,
+    run: &Run,
+) -> Result<Kept<Weights>, TrainError> {
+    let (of, mix) = network.plan();
     let held: Vec<&Line> = lines.held.iter().collect();
     let count = course.rounds * lines.learn.len() + (course.rounds + 1) * held.len();
     let stage = run.stage(of, count);
     let start = Weights::of(m, network.name());
     let mut adam = Adam::new(&start);
-    let steps = course.rounds * lines.learn.len().div_ceil(BATCH);
+    let steps_of_round = lines.learn.len().div_ceil(BATCH);
+    let steps = course.rounds * steps_of_round;
     let mut step = 0;
+    let mut now = start.clone();
+    // What is judged and kept. Learning always goes on from the last weights.
+    let mut average = start.clone();
+    let share = course.share(steps_of_round);
 
     let loss = |w: &Weights| {
         let found = network.loss(w, &held, run)?;
         stage.add(held.len());
         Ok(found)
     };
-    let round = |w: &mut Weights, round: usize| {
+    let round = |round: usize| {
         let seed = Rng::derive(run.seed_for(mix), round as u64);
         for batch in &batches(lines, seed) {
-            let g = network.gradient(w, batch, run)?;
+            let g = network.gradient(&now, batch, run)?;
             let rate = rate(course.rate, step, steps);
             step += 1;
             // A gradient that is not finite changes nothing.
-            adam.step(w, &g, rate, course.limit);
+            adam.step(&mut now, &g, rate, course.limit);
+            average.follow(&now, share);
             stage.add(batch.len());
         }
-        Ok(())
+        Ok(average.clone())
     };
-    let kept = keep_best(&course, start, loss, round)?;
+    let kept = keep_best(course, start, loss, round)?;
     stage.finish();
     Ok(kept)
 }
@@ -201,14 +244,14 @@ impl<W> Kept<W> {
     }
 }
 
-/// Goes through the rounds of a course and keeps the weights with the lowest
-/// whole `loss`, which can be those of the `start`. A loss that is not finite
-/// never wins.
-fn keep_best<W: Clone>(
+/// Goes through the rounds of a course, each of which gives weights, and keeps
+/// those with the lowest whole `loss`, which can be those of the `start`. A
+/// loss that is not finite never wins.
+fn keep_best<W>(
     course: &Course,
     start: W,
     loss: impl Fn(&W) -> Result<Loss, TrainError>,
-    mut round: impl FnMut(&mut W, usize) -> Result<(), TrainError>,
+    mut round: impl FnMut(usize) -> Result<W, TrainError>,
 ) -> Result<Kept<W>, TrainError> {
     let finite = |v: f64| if v.is_finite() { v } else { f64::INFINITY };
     let loss = |w: &W| {
@@ -218,7 +261,6 @@ fn keep_best<W: Clone>(
         })
     };
     let before = loss(&start)?;
-    let mut now = start.clone();
     let mut kept = Kept {
         weights: start,
         before,
@@ -227,13 +269,13 @@ fn keep_best<W: Clone>(
     };
     let mut best = 0;
     while kept.rounds < course.rounds && kept.rounds < best + course.patience {
-        round(&mut now, kept.rounds)?;
+        let weights = round(kept.rounds)?;
         kept.rounds += 1;
-        let found = loss(&now)?;
+        let found = loss(&weights)?;
         if found.whole < kept.after.whole {
             best = kept.rounds;
             kept.after = found;
-            kept.weights = now.clone();
+            kept.weights = weights;
         }
     }
     Ok(kept)
@@ -242,6 +284,101 @@ fn keep_best<W: Clone>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::Control;
+    use crate::testing::tiny;
+    use crate::train::LearnOptions;
+    use crate::train::testing::wavy_line;
+
+    /// So many lines to learn from, and 4 held back.
+    fn wavy(learn: usize) -> Lines {
+        let line = |i: usize| wavy_line(5, 60, i as u64);
+        Lines {
+            learn: (4..4 + learn).map(line).collect(),
+            held: (0..4).map(line).collect(),
+        }
+    }
+
+    fn learned(course: &Course, network: Network, lines: &Lines) -> Kept<Weights> {
+        let control = Control::new();
+        let run = Run::new(&LearnOptions::default().threads(2), &control, 50);
+        go_through(course, network, &tiny(), lines, &run).unwrap()
+    }
+
+    fn bits(w: &Weights) -> Vec<u32> {
+        let numbers = w.0.values().flat_map(|t| &t.data);
+        numbers.map(|v| v.to_bits()).collect()
+    }
+
+    const WRITER_ALONE: Network = Network::Writer(None);
+
+    /// The last weights after one round of two steps, and their average with
+    /// this share, step by step as the course should do it.
+    fn by_hand(network: Network, lines: &Lines, share: f32) -> [Weights; 2] {
+        let (course, control) = (network.course(), Control::new());
+        let run = Run::new(&LearnOptions::default().threads(2), &control, 50);
+        let mut last = Weights::of(&tiny(), network.name());
+        let (mut average, mut adam) = (last.clone(), Adam::new(&last));
+        let batches = batches(lines, Rng::derive(run.seed_for(network.plan().1), 0));
+        assert_eq!(batches.len(), 2);
+        for (step, batch) in batches.iter().enumerate() {
+            let g = network.gradient(&last, batch, &run).unwrap();
+            adam.step(&mut last, &g, rate(course.rate, step, 2), course.limit);
+            for (average, last) in average.0.values_mut().zip(last.0.values()) {
+                for (average, last) in average.data.iter_mut().zip(&last.data) {
+                    *average += share * (last - *average);
+                }
+            }
+        }
+        [last, average]
+    }
+
+    #[test]
+    fn the_writer_keeps_the_average_and_not_the_last_weights() {
+        let lines = wavy(20);
+        let [last, average] = by_hand(WRITER_ALONE, &lines, 1.0 / 12.0);
+        let once = Course {
+            rounds: 1,
+            ..WRITER
+        };
+        let kept = learned(&once, WRITER_ALONE, &lines);
+        assert_eq!(bits(&kept.weights), bits(&average));
+        assert_ne!(bits(&kept.weights), bits(&last));
+        // The losses are its own, too.
+        let control = Control::new();
+        let run = Run::new(&LearnOptions::default().threads(2), &control, 50);
+        let held: Vec<&Line> = lines.held.iter().collect();
+        let loss = WRITER_ALONE.loss(&average, &held, &run).unwrap();
+        assert_eq!(kept.after, loss);
+    }
+
+    #[test]
+    fn the_reader_keeps_its_last_weights() {
+        let lines = wavy(20);
+        let [last, _] = by_hand(Network::Reader, &lines, 1.0);
+        let once = Course {
+            rounds: 1,
+            ..READER
+        };
+        let kept = learned(&once, Network::Reader, &lines);
+        assert_eq!(bits(&kept.weights), bits(&last));
+    }
+
+    #[test]
+    fn a_few_lines_are_enough_to_leave_the_start() {
+        // Two steps in each round.
+        let kept = learned(&WRITER, WRITER_ALONE, &wavy(20));
+        let kept = kept.check_gain().unwrap();
+        assert_ne!(bits(&kept.weights), bits(&Weights::of(&tiny(), "writer")));
+    }
+
+    #[test]
+    fn the_window_is_six_rounds_of_any_length() {
+        for steps in [1, 2, 113] {
+            assert_eq!(WRITER.share(steps), 1.0 / (6 * steps) as f32);
+            assert_eq!(READER.share(steps), 1.0);
+        }
+        assert_eq!(WRITER.share(0), 1.0);
+    }
 
     #[test]
     fn batches_have_every_line_to_learn_from_once() {
@@ -280,11 +417,7 @@ mod tests {
 
     fn rounds_of(losses: &[Loss]) -> Kept<usize> {
         let loss = |round: &usize| Ok(losses[*round]);
-        let next = |w: &mut usize, round: usize| {
-            assert_eq!(*w, round);
-            *w += 1;
-            Ok(())
-        };
+        let next = |round: usize| Ok(round + 1);
         keep_best(&WRITER, 0, loss, next).unwrap()
     }
 
@@ -331,10 +464,7 @@ mod tests {
         assert_eq!(rounds(&losses).rounds, 30);
         // The reader goes through all its rounds.
         let loss = |round: &usize| Ok(plain(*round as f64));
-        let next = |w: &mut usize, _| {
-            *w += 1;
-            Ok(())
-        };
+        let next = |round: usize| Ok(round + 1);
         assert_eq!(keep_best(&READER, 0, loss, next).unwrap().rounds, 6);
     }
 

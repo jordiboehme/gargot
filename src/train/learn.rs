@@ -71,7 +71,10 @@ pub struct Report {
     pub ask: usize,
     /// How many lines were left out because their text is wrong.
     pub dropped: usize,
-    /// How many rounds the network that writes learned.
+    /// How many rounds the network that writes learned. The new model has an
+    /// average of its weights over several rounds, as the weights of one round
+    /// alone can write much worse than those of the next. `after` is about
+    /// this average, too.
     pub rounds: usize,
     /// How badly the model wrote this hand at the start: the loss for each
     /// point of the lines that were held back. Lower is better, and it can
@@ -324,7 +327,7 @@ impl<'a> Run<'a> {
     /// The whole progress: fine enough for many steps, and it fits in 32 bits.
     const WHOLE: usize = 1_000_000_000;
 
-    fn new(options: &LearnOptions, control: &'a Control, all: usize) -> Run<'a> {
+    pub(super) fn new(options: &LearnOptions, control: &'a Control, all: usize) -> Run<'a> {
         control.start(Run::WHOLE);
         let cores = || std::thread::available_parallelism().map_or(1, usize::from);
         Run {
@@ -366,7 +369,8 @@ impl<'a> Run<'a> {
 /// How long it takes to judge a line, to learn to read it once, to find its
 /// score for the limit and to write a word. Measured with the Ductus model
 /// and 120 lines: the writer learned from a line in 130 ms, with the reward
-/// for readable writing.
+/// for readable writing. The average of its weights takes no time worth
+/// counting, but gets better so evenly that all rounds are usually needed.
 const JUDGE_TIME: f64 = 0.4;
 const READER_TIME: f64 = 0.4;
 const LIMIT_TIME: f64 = 0.2;

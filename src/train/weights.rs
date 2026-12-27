@@ -62,6 +62,21 @@ impl Weights {
         assert_eq!(sizes(self), sizes(other), "these are other tensors");
     }
 
+    /// Moves by a `share` of the way to `other`, which must have the same
+    /// tensors. With a share of 1 these are exactly the `other` ones.
+    pub(crate) fn follow(&mut self, other: &Weights, share: f32) {
+        self.assert_same_tensors(other);
+        if share >= 1.0 {
+            self.clone_from(other);
+            return;
+        }
+        for (a, b) in self.0.values_mut().zip(other.0.values()) {
+            for (a, b) in a.data.iter_mut().zip(&b.data) {
+                *a += share * (b - *a);
+            }
+        }
+    }
+
     /// Adds the numbers of `other`, which must have the same tensors.
     pub(crate) fn add(&mut self, other: &Weights) {
         self.assert_same_tensors(other);
@@ -181,6 +196,27 @@ mod tests {
         };
         assert_eq!(go(30), (false, 0.0));
         assert_eq!(go(0), (true, 3.0));
+    }
+
+    #[test]
+    fn weights_follow_others_by_a_share_of_the_way() {
+        let name = "writer.output_layer.bias";
+        let mut average = Weights::of(&tiny(), "writer").zeros_like();
+        let mut now = average.clone();
+        let mut found = Vec::new();
+        for v in [8.0, 8.0, -4.0] {
+            now.get_mut(name).data[1] = v;
+            average.follow(&now, 0.25);
+            found.push(average.get(name).data[1]);
+        }
+        // 0 + (8 - 0) / 4, 2 + (8 - 2) / 4, 3.5 + (-4 - 3.5) / 4
+        assert_eq!(found, [2.0, 3.5, 1.625]);
+        assert_eq!(average.get(name).data[0], 0.0);
+        // All of the way is exact, also where a difference would be rounded.
+        average.get_mut(name).data[1] = 1e9;
+        now.get_mut(name).data[1] = 0.1;
+        average.follow(&now, 1.0);
+        assert_eq!(average.get(name).data[1], 0.1);
     }
 
     #[test]
