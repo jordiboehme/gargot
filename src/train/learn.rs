@@ -1,11 +1,14 @@
 //! Learning a handwriting: from text and pen strokes to a model that writes
 //! in that hand. Nobody decides anything in between, numbers do.
 
-use super::adam::Adam;
-use super::judge::{Limits, judge_lines};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
+use super::course::{Kept, Network, READER, WRITER, train};
+use super::judge::{Judgement, Limits, judge_lines};
 use super::sample::{Line, Prepared, Scale, prepare};
 use super::weights::Weights;
-use super::{Sample, TrainError, Verdict, reader, writer};
+use super::{Sample, TrainError, Verdict, reader};
 use crate::control::{Control, Stage};
 use crate::measure::{MOST_WORDS, MeasureError, Readable};
 use crate::model::Model;
@@ -17,13 +20,6 @@ use crate::rounds::in_parallel;
 const FEWEST_LINES: usize = 50;
 /// One line of this many is held back.
 const HELD_BACK: usize = 10;
-/// How many lines make one step of the weights.
-const BATCH: usize = 16;
-/// How much the lifts count in the loss of the writer. From Ductus.
-const LIFT_WEIGHT: f32 = 8.0;
-/// The rate falls to this share of the first one.
-const LAST_RATE: f64 = 0.1;
-
 /// How learning goes on. [`LearnOptions::default`] is a good start.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LearnOptions {
@@ -60,7 +56,8 @@ pub struct Learned {
 }
 
 /// How the learning went. Samples that nothing can learn from are not in any
-/// of the numbers; [`Model::judge`] says why.
+/// of the numbers; [`Model::judge`] says why. A sample that was given several
+/// times counts once.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
     /// How many lines the model learned from or was tested with.
@@ -96,31 +93,34 @@ impl Model {
         options: &LearnOptions,
         control: &Control,
     ) -> Result<Learned, TrainError> {
-        learn_with(self, name, samples, options, control, measure)
+        learn_with(self, name, samples, options, control, &judge_lines, measure)
     }
 }
 
-/// The steps of learning, in their order. `measure` is the last one.
+/// What judges lines: [`judge_lines`].
+type Look<'a> = dyn Fn(&Model, &[&Prepared], &Scale, Limits, usize, Stage) -> Result<Vec<Judgement>, TrainError>
+    + 'a;
+
+/// The steps of learning, in their order. `look` judges the lines in the
+/// first and the third one, `measure` is the last one.
 fn learn_with(
     base: &Model,
     name: &str,
     samples: &[Sample],
     options: &LearnOptions,
     control: &Control,
+    look: &Look,
     measure: impl FnOnce(Model, &Run) -> Result<(Model, Readable), TrainError>,
 ) -> Result<Learned, TrainError> {
-    let prepared: Vec<Prepared> = samples
-        .iter()
-        .filter_map(|s| prepare(base, s).ok())
-        .collect();
+    let prepared = without_copies(samples.iter().filter_map(|s| prepare(base, s).ok()));
     let mut run = Run::new(options, control, prepared.len());
 
-    let (good, unsure) = judge(base, &prepared, &mut run)?;
+    let (good, unsure) = judge(base, &prepared, look, &mut run)?;
     let scale = Scale::of(&good);
     let mut lines = Lines::default();
     lines.add(on_scale(&scale, &good), run.seed_for(HOLD_BACK));
     let m = learn_to_read(base, name, &scale, &lines, &run)?;
-    let left_out = judge_again(&m, &unsure, &scale, &mut lines, &mut run)?;
+    let left_out = judge_again(&m, &unsure, &scale, look, &mut lines, &mut run)?;
     let (m, writer) = learn_to_write(&m, &lines, &run)?;
     let m = set_limit(m, &lines.held, &run)?;
     let (model, readable) = measure(m, &run)?;
@@ -139,17 +139,37 @@ fn learn_with(
     Ok(Learned { model, report })
 }
 
+/// Every line once. Lines with the same text and the same strokes are copies,
+/// wherever they are on the page. When a person checked one, all count as
+/// checked.
+fn without_copies(lines: impl Iterator<Item = Prepared>) -> Vec<Prepared> {
+    let mut each: Vec<Prepared> = Vec::new();
+    let mut places: HashMap<_, usize> = HashMap::new();
+    for line in lines {
+        let strokes: Vec<_> = line.points.iter().map(|p| p.map(f32::to_bits)).collect();
+        match places.entry((line.text.clone(), strokes)) {
+            Entry::Occupied(place) => each[*place.get()].checked |= line.checked,
+            Entry::Vacant(place) => {
+                place.insert(each.len());
+                each.push(line);
+            }
+        }
+    }
+    each
+}
+
 /// Step 1: the lines whose text is right, and all others.
 fn judge<'a>(
     base: &Model,
     lines: &'a [Prepared],
+    look: &Look,
     run: &mut Run,
 ) -> Result<(Vec<&'a Prepared>, Vec<&'a Prepared>), TrainError> {
     let lines: Vec<&Prepared> = lines.iter().collect();
     // The unit of the strokes is unknown, so not the scale of the model.
     let scale = Scale::of(&lines);
     let stage = run.stage(Step::Judge, lines.len());
-    let judged = judge_lines(base, &lines, &scale, Limits::FIRST, run.threads, stage)?;
+    let judged = look(base, &lines, &scale, Limits::FIRST, run.threads, stage)?;
     let (mut good, mut unsure) = (Vec::new(), Vec::new());
     for (line, judged) in lines.into_iter().zip(judged) {
         if judged.verdict == Verdict::Use {
@@ -183,7 +203,7 @@ fn learn_to_read(
     let learned = train(Network::Reader, base, lines, run)?;
     let m = learned.weights.put_into(base);
     m.and_then(|m| m.with_hand(name, mean, std))
-        .map_err(|_| TrainError::Unreadable)
+        .map_err(|_| TrainError::Damaged)
 }
 
 /// Step 3: looks again at the `unsure` lines, with the reader that knows the
@@ -192,11 +212,12 @@ fn judge_again(
     m: &Model,
     unsure: &[&Prepared],
     scale: &Scale,
+    look: &Look,
     lines: &mut Lines,
     run: &mut Run,
 ) -> Result<Vec<Verdict>, TrainError> {
     let stage = run.stage(Step::JudgeAgain, unsure.len());
-    let judged = judge_lines(m, unsure, scale, Limits::AGAIN, run.threads, stage)?;
+    let judged = look(m, unsure, scale, Limits::AGAIN, run.threads, stage)?;
     let (mut good, mut left_out) = (Vec::new(), Vec::new());
     for (line, judged) in unsure.iter().zip(judged) {
         if judged.verdict == Verdict::Use {
@@ -218,7 +239,7 @@ fn learn_to_write(
 ) -> Result<(Model, Kept<Weights>), TrainError> {
     let learned = train(Network::Writer, m, lines, run)?.check_gain()?;
     let m = learned.weights.put_into(m);
-    Ok((m.map_err(|_| TrainError::Unreadable)?, learned))
+    Ok((m.map_err(|_| TrainError::Damaged)?, learned))
 }
 
 /// Step 5: a try can be read when it reads as well as this person's own lines.
@@ -257,21 +278,19 @@ fn limit(mut scores: Vec<f32>) -> f32 {
 /// What the random numbers are for, so that each use has its own.
 const HOLD_BACK: u64 = 0;
 const HOLD_BACK_AGAIN: u64 = 1;
-const MIX_READER: u64 = 2;
-const MIX_WRITER: u64 = 3;
 
 /// What all steps need to know.
-struct Run<'a> {
+pub(crate) struct Run<'a> {
     seed: u64,
-    threads: usize,
-    control: &'a Control,
+    pub(crate) threads: usize,
+    pub(crate) control: &'a Control,
     /// How many lines there are, and how many of them are learned from.
     all: usize,
     used: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Step {
+pub(crate) enum Step {
     Judge,
     Reader,
     JudgeAgain,
@@ -292,9 +311,11 @@ impl Step {
 }
 
 impl<'a> Run<'a> {
+    /// The whole progress: fine enough for many steps, and it fits in 32 bits.
+    const WHOLE: usize = 1_000_000_000;
+
     fn new(options: &LearnOptions, control: &'a Control, all: usize) -> Run<'a> {
-        // Fine enough for many steps, and it fits in 32 bits.
-        control.start(1_000_000_000);
+        control.start(Run::WHOLE);
         let cores = || std::thread::available_parallelism().map_or(1, usize::from);
         Run {
             seed: options.seed,
@@ -306,7 +327,7 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn seed_for(&self, what: u64) -> u64 {
+    pub(crate) fn seed_for(&self, what: u64) -> u64 {
         Rng::derive(self.seed, what)
     }
 
@@ -325,7 +346,7 @@ impl<'a> Run<'a> {
     }
 
     /// The part of the progress for a step that counts to `count`.
-    fn stage(&self, step: Step, count: usize) -> Stage<'a> {
+    pub(crate) fn stage(&self, step: Step, count: usize) -> Stage<'a> {
         let open = Step::ALL[step as usize..].iter().map(|s| self.time(*s));
         let share = self.time(step) / open.sum::<f64>();
         self.control.stage(count, share)
@@ -343,16 +364,32 @@ const WORD_TIME: f64 = 0.7;
 /// The lines to learn from, and those that are only looked at to see whether
 /// the learning helps. They are the same for both networks.
 #[derive(Default)]
-struct Lines {
-    learn: Vec<Line>,
-    held: Vec<Line>,
+pub(crate) struct Lines {
+    pub(crate) learn: Vec<Line>,
+    pub(crate) held: Vec<Line>,
 }
 
 impl Lines {
     /// Adds lines and holds back some of them. The others stay where they are.
+    /// The same text is never on both sides: who has learned a text does
+    /// better with it, so it would tell nothing.
     fn add(&mut self, lines: Vec<Line>, seed: u64) {
-        let (learn, held) = hold_back(lines.len(), seed);
-        let pick = |of: Vec<usize>| of.into_iter().map(|i| lines[i].clone());
+        let has = |side: &[Line], line: &Line| side.iter().any(|l| l.text == line.text);
+        let mut new = Vec::new();
+        for line in lines {
+            if has(&self.held, &line) {
+                self.held.push(line);
+            } else if has(&self.learn, &line) {
+                self.learn.push(line);
+            } else {
+                new.push(line);
+            }
+        }
+        let all = self.learn.len() + self.held.len() + new.len();
+        let wanted = (all / HELD_BACK).saturating_sub(self.held.len());
+        let texts: Vec<&[usize]> = new.iter().map(|line| &line.text[..]).collect();
+        let (learn, held) = hold_back(&texts, wanted, self.held.is_empty(), seed);
+        let pick = |of: Vec<usize>| of.into_iter().map(|i| new[i].clone());
         self.learn.extend(pick(learn));
         self.held.extend(pick(held));
     }
@@ -362,16 +399,45 @@ fn on_scale(scale: &Scale, lines: &[&Prepared]) -> Vec<Line> {
     lines.iter().map(|line| Line::new(scale, line)).collect()
 }
 
-/// The numbers up to `count`, split into those to learn from and those that
-/// are held back.
-fn hold_back(count: usize, seed: u64) -> (Vec<usize>, Vec<usize>) {
-    let mut held = mixed(count, seed);
-    let learn = held.split_off(count / HELD_BACK);
-    (learn, held)
+/// The numbers of the lines with these `texts`, split into those to learn from
+/// and those that are held back: about `wanted`, and one text in any case when
+/// there `must` be one. All lines with the same text stay together.
+fn hold_back(texts: &[&[usize]], wanted: usize, must: bool, seed: u64) -> (Vec<usize>, Vec<usize>) {
+    // In the order of their first line, so that the seed decides alone.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut group_of = HashMap::new();
+    for (i, text) in texts.iter().enumerate() {
+        let group = *group_of.entry(text).or_insert(groups.len());
+        if group == groups.len() {
+            groups.push(Vec::new());
+        }
+        groups[group].push(i);
+    }
+    let order = mixed(groups.len(), seed);
+    let mut is_held = vec![false; groups.len()];
+    let mut held = 0;
+    for group in &order {
+        let with = held + groups[*group].len();
+        if with.abs_diff(wanted) < held.abs_diff(wanted) {
+            is_held[*group] = true;
+            held = with;
+        }
+    }
+    if held == 0 && must {
+        let smallest = order.iter().min_by_key(|group| groups[**group].len());
+        smallest
+            .into_iter()
+            .for_each(|group| is_held[*group] = true);
+    }
+    let side = |held: bool| {
+        let own = order.iter().filter(|group| is_held[**group] == held);
+        own.flat_map(|group| groups[*group].clone()).collect()
+    };
+    (side(false), side(true))
 }
 
 /// The numbers up to `count` in an order the `seed` gives.
-fn mixed(count: usize, seed: u64) -> Vec<usize> {
+pub(crate) fn mixed(count: usize, seed: u64) -> Vec<usize> {
     let mut rng = Rng::new(seed);
     let mut all: Vec<usize> = (0..count).collect();
     for i in (1..count).rev() {
@@ -380,192 +446,9 @@ fn mixed(count: usize, seed: u64) -> Vec<usize> {
     all
 }
 
-/// How a network learns.
-struct Course {
-    /// How many times it sees all lines at most.
-    rounds: usize,
-    /// It stops after so many rounds without a better one.
-    patience: usize,
-    /// The first rate of Adam.
-    rate: f64,
-    /// The longest gradient.
-    limit: f32,
-}
-
-const READER: Course = Course {
-    rounds: 6,
-    // Never stops early.
-    patience: 6,
-    rate: 4e-4,
-    limit: 5.0,
-};
-const WRITER: Course = Course {
-    rounds: 30,
-    patience: 3,
-    rate: 2e-4,
-    limit: 10.0,
-};
-
-#[derive(Clone, Copy)]
-enum Network {
-    Reader,
-    Writer,
-}
-
-impl Network {
-    fn name(self) -> &'static str {
-        match self {
-            Network::Reader => "reader",
-            Network::Writer => "writer",
-        }
-    }
-
-    /// How it learns, its step and what mixes its lines.
-    fn plan(self) -> (Course, Step, u64) {
-        match self {
-            Network::Reader => (READER, Step::Reader, MIX_READER),
-            Network::Writer => (WRITER, Step::Writer, MIX_WRITER),
-        }
-    }
-
-    /// The gradient of a batch.
-    fn gradient(self, w: &Weights, batch: &[&Line], run: &Run) -> Result<Weights, TrainError> {
-        let mut g = w.zeros_like();
-        let (threads, stop) = (run.threads, &run.control.stop);
-        let done = match self {
-            Network::Reader => reader::learn_step(w, batch, threads, stop, &mut g).is_some(),
-            Network::Writer => {
-                writer::learn_step(w, batch, LIFT_WEIGHT, threads, stop, &mut g).is_some()
-            }
-        };
-        if done {
-            Ok(g)
-        } else {
-            Err(TrainError::Cancelled)
-        }
-    }
-
-    /// How badly it does with `lines`. Infinite when one of them has no loss.
-    fn loss(self, w: &Weights, lines: &[&Line], run: &Run) -> Result<f64, TrainError> {
-        let (threads, stop) = (run.threads, &run.control.stop);
-        let loss = match self {
-            Network::Reader => reader::loss(w, lines, threads, stop).map(|found| {
-                if found.lines == lines.len() {
-                    found.mean
-                } else {
-                    f64::INFINITY
-                }
-            }),
-            Network::Writer => writer::loss(w, lines, threads, stop).map(|found| {
-                (found.pen + f64::from(LIFT_WEIGHT) * found.lift) / found.points as f64
-            }),
-        };
-        loss.ok_or(TrainError::Cancelled)
-    }
-}
-
-/// Teaches a network of `m` the `lines`.
-fn train(
-    network: Network,
-    m: &Model,
-    lines: &Lines,
-    run: &Run,
-) -> Result<Kept<Weights>, TrainError> {
-    let (course, step, mix) = network.plan();
-    let held: Vec<&Line> = lines.held.iter().collect();
-    let count = course.rounds * lines.learn.len() + (course.rounds + 1) * held.len();
-    let stage = run.stage(step, count);
-    let start = Weights::of(m, network.name());
-    let mut adam = Adam::new(&start);
-    let batches = lines.learn.len().div_ceil(BATCH);
-
-    let loss = |w: &Weights| {
-        let found = network.loss(w, &held, run)?;
-        stage.add(held.len());
-        Ok(found)
-    };
-    let round = |w: &mut Weights, round: usize| {
-        let order = mixed(
-            lines.learn.len(),
-            Rng::derive(run.seed_for(mix), round as u64),
-        );
-        for (i, batch) in order.chunks(BATCH).enumerate() {
-            let batch: Vec<&Line> = batch.iter().map(|i| &lines.learn[*i]).collect();
-            let g = network.gradient(w, &batch, run)?;
-            let rate = rate(course.rate, round * batches + i, course.rounds * batches);
-            // A gradient that is not finite changes nothing.
-            adam.step(w, &g, rate, course.limit);
-            stage.add(batch.len());
-        }
-        Ok(())
-    };
-    let kept = keep_best(&course, start, loss, round)?;
-    stage.finish();
-    Ok(kept)
-}
-
-/// The rate of one of `steps` steps: it falls evenly.
-fn rate(first: f64, step: usize, steps: usize) -> f32 {
-    let done = step as f64 / (steps - 1).max(1) as f64;
-    (first * (1.0 - (1.0 - LAST_RATE) * done)) as f32
-}
-
-/// The best weights of all rounds.
-#[derive(Debug)]
-struct Kept<W> {
-    weights: W,
-    /// The loss of the weights at the start, and of these.
-    before: f64,
-    after: f64,
-    /// How many rounds there were.
-    rounds: usize,
-}
-
-impl<W> Kept<W> {
-    /// An error when no round was better than the start.
-    fn check_gain(self) -> Result<Self, TrainError> {
-        if self.after < self.before {
-            Ok(self)
-        } else {
-            Err(TrainError::NoGain)
-        }
-    }
-}
-
-/// Goes through the rounds of a course and keeps the weights with the lowest
-/// `loss`, which can be those of the `start`. A loss that is not finite never
-/// wins.
-fn keep_best<W: Clone>(
-    course: &Course,
-    start: W,
-    loss: impl Fn(&W) -> Result<f64, TrainError>,
-    mut round: impl FnMut(&mut W, usize) -> Result<(), TrainError>,
-) -> Result<Kept<W>, TrainError> {
-    let loss = |w: &W| loss(w).map(|v| if v.is_finite() { v } else { f64::INFINITY });
-    let before = loss(&start)?;
-    let mut now = start.clone();
-    let mut kept = Kept {
-        weights: start,
-        before,
-        after: before,
-        rounds: 0,
-    };
-    let mut best = 0;
-    while kept.rounds < course.rounds && kept.rounds < best + course.patience {
-        round(&mut now, kept.rounds)?;
-        kept.rounds += 1;
-        let found = loss(&now)?;
-        if found < kept.after {
-            best = kept.rounds;
-            kept.after = found;
-            kept.weights = now.clone();
-        }
-    }
-    Ok(kept)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -577,6 +460,11 @@ mod tests {
     /// Lines the tiny model can learn from. Its reader reads nothing, so a
     /// person has checked them.
     fn good(count: usize) -> Vec<Sample> {
+        // Another text for each line.
+        let text = |seed: usize| {
+            let letter = |place| ['a', 'b', 'c'][seed / 3_usize.pow(place) % 3];
+            (0..8).map(letter).collect()
+        };
         let sample = |seed: usize| {
             let mut at = [0.0, 0.0];
             let line = wavy_line(4, 60, seed as u64);
@@ -585,7 +473,7 @@ mod tests {
                 at
             });
             Sample {
-                text: ["abca", "cab.", "bcb a", "ca.ba"][seed % 4].into(),
+                text: text(seed),
                 strokes: vec![stroke.collect()],
                 checked: true,
             }
@@ -598,7 +486,9 @@ mod tests {
     fn learn(samples: &[Sample], options: &LearnOptions) -> Learned {
         let measure = |m, _: &Run| Ok((m, NONE));
         let control = Control::new();
-        let learned = learn_with(&tiny(), "mine", samples, options, &control, measure);
+        let base = tiny();
+        let look = &judge_lines;
+        let learned = learn_with(&base, "mine", samples, options, &control, look, measure);
         assert_eq!(control.progress(), 1.0);
         learned.unwrap()
     }
@@ -629,33 +519,205 @@ mod tests {
 
     #[test]
     fn held_back_lines_are_never_learned_from() {
-        let (learn, held) = hold_back(50, 3);
+        let texts: Vec<[usize; 1]> = (0..50).map(|i| [i]).collect();
+        let texts: Vec<&[usize]> = texts.iter().map(|t| &t[..]).collect();
+        let hold_back = |seed| hold_back(&texts, 5, true, seed);
+        let (learn, held) = hold_back(3);
         assert_eq!((learn.len(), held.len()), (45, 5));
         let mut all = [&learn[..], &held].concat();
         all.sort();
         assert_eq!(all, (0..50).collect::<Vec<_>>());
-        assert_eq!(hold_back(50, 3), (learn, held.clone()));
-        assert_ne!(hold_back(50, 4).1, held);
+        assert_eq!(hold_back(3), (learn, held.clone()));
+        assert_ne!(hold_back(4).1, held);
     }
 
     #[test]
     fn lines_that_join_do_not_change_the_others() {
-        // Each line is known by its text.
-        let line = |i: usize| Line {
-            text: vec![i],
-            steps: Vec::new(),
-        };
         let texts = |lines: &[Line]| lines.iter().map(|l| l.text[0]).collect::<Vec<_>>();
         let mut lines = Lines::default();
-        lines.add((0..60).map(line).collect(), 1);
+        lines.add(with_texts(0..60), 1);
         let (learn, held) = (texts(&lines.learn), texts(&lines.held));
-        lines.add((60..90).map(line).collect(), 2);
+        lines.add(with_texts(60..90), 2);
         assert_eq!((lines.learn.len(), lines.held.len()), (81, 9));
         assert_eq!(texts(&lines.learn)[..54], learn);
         assert_eq!(texts(&lines.held)[..6], held);
         let mut all = [texts(&lines.learn), texts(&lines.held)].concat();
         all.sort();
         assert_eq!(all, (0..90).collect::<Vec<_>>());
+    }
+
+    /// The first 60 lines are good at once, the others when the model of this
+    /// hand reads them with the strict limits.
+    #[test]
+    fn the_second_look_is_with_the_learned_reader() {
+        let base = tiny();
+        let seen = std::sync::Mutex::new(Vec::new());
+        let reader = |m: &Model| m.numbers("reader.fc.weight");
+        let look = |m: &Model, lines: &[&Prepared], _: &Scale, limits, _, stage: Stage| {
+            let mut seen = seen.lock().unwrap();
+            let second = !seen.is_empty();
+            seen.push((m.name().to_owned(), reader(m), limits, lines.len()));
+            stage.finish();
+            let judged = |i| Judgement {
+                score: 0.5,
+                wrong: 5.0,
+                verdict: if second || i < 60 {
+                    Verdict::Use
+                } else {
+                    Verdict::Ask
+                },
+            };
+            Ok((0..lines.len()).map(judged).collect())
+        };
+        let measure = |m, _: &Run| Ok((m, NONE));
+        let (samples, control) = (good(80), Control::new());
+        let options = LearnOptions::default().threads(2);
+        let learned = learn_with(&base, "mine", &samples, &options, &control, &look, measure);
+        let Learned { model, report } = learned.unwrap();
+        assert_eq!((report.used, report.ask, report.dropped), (80, 0, 0));
+        assert_ne!(reader(&model), reader(&base));
+        let expected = [
+            ("tiny".to_owned(), reader(&base), Limits::FIRST, 80),
+            ("mine".to_owned(), reader(&model), Limits::AGAIN, 20),
+        ];
+        assert!(*seen.lock().unwrap() == expected);
+    }
+
+    /// The texts of both sides, sorted and each once.
+    fn sides(lines: &Lines) -> [Vec<usize>; 2] {
+        [&lines.learn, &lines.held].map(|side| {
+            let mut texts: Vec<usize> = side.iter().map(|l| l.text[0]).collect();
+            texts.sort();
+            texts.dedup();
+            texts
+        })
+    }
+
+    /// Lines with these texts, each a number.
+    fn with_texts(texts: impl IntoIterator<Item = usize>) -> Vec<Line> {
+        let line = |i| Line {
+            text: vec![i],
+            steps: Vec::new(),
+        };
+        texts.into_iter().map(line).collect()
+    }
+
+    #[test]
+    fn the_same_text_is_never_on_both_sides() {
+        for seed in 0..20 {
+            // 20 texts, each written 5 times.
+            let mut lines = Lines::default();
+            lines.add(with_texts((0..100).map(|i| i % 20)), seed);
+            assert_eq!((lines.learn.len(), lines.held.len()), (90, 10));
+            let [learn, held] = sides(&lines);
+            assert!(held.iter().all(|t| !learn.contains(t)), "{held:?}");
+            // Late ones go to the side of their text, new ones to any.
+            lines.add(with_texts(0..60), seed + 100);
+            assert_eq!((lines.learn.len(), lines.held.len()), (144, 16));
+            let [learn_now, held_now] = sides(&lines);
+            assert!(held_now.iter().all(|t| !learn_now.contains(t)));
+            assert!(learn.iter().all(|t| learn_now.contains(t)));
+            assert!(held.iter().all(|t| held_now.contains(t)));
+        }
+    }
+
+    #[test]
+    fn something_is_always_held_back() {
+        for (texts, held) in [
+            // No text is near 6 of 60 lines: the rarest is taken.
+            ([20, 15, 25], 15),
+            ([1, 30, 29], 1),
+        ] {
+            let mut lines = Lines::default();
+            let each = texts.iter().enumerate();
+            lines.add(with_texts(each.flat_map(|(i, n)| vec![i; *n])), 3);
+            assert_eq!(lines.held.len(), held, "{texts:?}");
+            assert_eq!(sides(&lines)[1].len(), 1);
+        }
+    }
+
+    #[test]
+    fn one_text_alone_is_no_gain() {
+        let mut samples = good(50);
+        samples.iter_mut().for_each(|s| s.text = "abca".into());
+        let options = LearnOptions::default().threads(2);
+        let found = tiny().learn("mine", &samples, &options, &Control::new());
+        assert_eq!(found.err(), Some(TrainError::NoGain));
+    }
+
+    #[test]
+    fn a_copy_of_a_sample_counts_once() {
+        let mut samples = good(49);
+        let mut copy = samples[3].clone();
+        // The same text and strokes, somewhere else on the page.
+        copy.text = format!(" {} ", copy.text);
+        for p in copy.strokes.iter_mut().flatten() {
+            p[0] += 1024.0;
+        }
+        samples.push(copy);
+        samples.push(samples[7].clone());
+        let go = |samples: &[Sample]| {
+            tiny().learn("mine", samples, &LearnOptions::default(), &Control::new())
+        };
+        let expected = TrainError::TooLittle {
+            found: 49,
+            needed: 50,
+        };
+        assert_eq!(go(&samples).err(), Some(expected));
+        // The same text written again is another line.
+        samples[49].strokes = good(60)[55].strokes.clone();
+        let used = learn(&samples, &LearnOptions::default().threads(2))
+            .report
+            .used;
+        assert_eq!(used, 50);
+    }
+
+    #[test]
+    fn a_copy_is_checked_when_one_of_them_is() {
+        let mut samples = good(50);
+        samples.insert(0, samples[8].clone());
+        samples[0].checked = false;
+        let report = learn(&samples, &LearnOptions::default().threads(2)).report;
+        assert_eq!((report.used, report.ask, report.dropped), (50, 0, 0));
+    }
+
+    #[test]
+    fn strokes_no_model_can_hold_are_said() {
+        let mut samples = good(50);
+        for p in samples
+            .iter_mut()
+            .flat_map(|s| s.strokes.iter_mut().flatten())
+        {
+            p[0] *= 1e9;
+        }
+        let options = LearnOptions::default().threads(2);
+        let found = tiny().learn("mine", &samples, &options, &Control::new());
+        assert_eq!(found.err(), Some(TrainError::Damaged));
+    }
+
+    #[test]
+    fn it_can_be_cancelled_at_any_time() {
+        let samples = {
+            let mut samples = good(70);
+            // Some to judge a second time.
+            samples[60..].iter_mut().for_each(|s| s.checked = false);
+            samples
+        };
+        let options = LearnOptions::default().threads(2);
+        for part in [0.01, 0.05, 0.1, 0.15, 0.2, 0.4, 0.7, 0.93, 0.97, 0.99] {
+            let control = Control::new();
+            let at = (part * Run::WHOLE as f64) as usize;
+            control.cancel_at.store(at, Ordering::Relaxed);
+            let (found, seen) = watched(&control, || {
+                tiny().learn("mine", &samples, &options, &control)
+            });
+            assert_eq!(found.err(), Some(TrainError::Cancelled), "{part}");
+            assert!(seen.is_sorted(), "{seen:?}");
+            assert!(
+                (part..1.0).contains(seen.last().unwrap()),
+                "{part}: {seen:?}"
+            );
+        }
     }
 
     #[test]
@@ -670,78 +732,11 @@ mod tests {
         let mut run = Run::new(&LearnOptions::default(), &control, 81);
         run.used = 60;
         let mut lines = Lines::default();
-        let left_out = judge_again(&m, &unsure, &scale, &mut lines, &mut run).unwrap();
+        let left_out =
+            judge_again(&m, &unsure, &scale, &judge_lines, &mut lines, &mut run).unwrap();
         assert_eq!(left_out, [Verdict::Drop]);
         assert_eq!((lines.learn.len(), lines.held.len()), (18, 2));
         assert_eq!(run.used, 80);
-    }
-
-    /// Goes through made-up losses, the first is the one before any round.
-    /// The weights are the number of the round.
-    fn rounds(losses: &[f64]) -> Kept<usize> {
-        let loss = |round: &usize| Ok(losses[*round]);
-        let next = |w: &mut usize, round: usize| {
-            assert_eq!(*w, round);
-            *w += 1;
-            Ok(())
-        };
-        keep_best(&WRITER, 0, loss, next).unwrap()
-    }
-
-    #[test]
-    fn the_best_round_is_kept() {
-        let found = rounds(&[6.0, 5.0, 4.0, 3.0, 3.1, 3.2, 3.3, 1.0]);
-        assert_eq!((found.rounds, found.weights), (6, 3));
-        assert_eq!((found.before, found.after), (6.0, 3.0));
-    }
-
-    #[test]
-    fn a_loss_that_is_not_a_number_never_wins() {
-        let bad = [f64::NAN, f64::NEG_INFINITY, f64::INFINITY];
-        let found = rounds(&[2.0, bad[0], bad[1], 1.0, bad[0], bad[1], bad[2]]);
-        assert_eq!((found.rounds, found.weights, found.after), (6, 3, 1.0));
-        let found = rounds(&[2.0, bad[0], bad[1], bad[2]]);
-        assert_eq!((found.weights, found.after), (0, 2.0));
-        let found = rounds(&[bad[0], 5.0, 6.0, 6.0, 6.0]);
-        assert_eq!((found.weights, found.after), (1, 5.0));
-    }
-
-    #[test]
-    fn the_last_planned_round_ends_it() {
-        let losses: Vec<f64> = (0..40).map(|i| -f64::from(i)).collect();
-        assert_eq!(rounds(&losses).rounds, 30);
-        // The reader goes through all its rounds.
-        let loss = |round: &usize| Ok(*round as f64);
-        let next = |w: &mut usize, _| {
-            *w += 1;
-            Ok(())
-        };
-        assert_eq!(keep_best(&READER, 0, loss, next).unwrap().rounds, 6);
-    }
-
-    #[test]
-    fn no_better_round_is_no_gain() {
-        let kept = |weights, after| Kept {
-            weights,
-            before: 2.0,
-            after,
-            rounds: 3,
-        };
-        assert!(
-            kept(1, 2.0)
-                .check_gain()
-                .is_err_and(|e| e == TrainError::NoGain)
-        );
-        assert_eq!(kept(1, 1.9).check_gain().unwrap().weights, 1);
-    }
-
-    #[test]
-    fn the_rate_falls_evenly_to_a_tenth() {
-        let found = [0, 50, 100].map(|step| rate(2e-4, step, 101));
-        for (found, expected) in found.into_iter().zip([2e-4, 1.1e-4, 2e-5]) {
-            assert!((found / expected - 1.0).abs() < 1e-5, "{found} {expected}");
-        }
-        assert_eq!(rate(1.0, 0, 1), 1.0);
     }
 
     #[test]

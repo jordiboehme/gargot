@@ -2,6 +2,7 @@
 
 mod adam;
 mod cell;
+mod course;
 mod judge;
 mod learn;
 mod reader;
@@ -30,11 +31,17 @@ pub enum TrainError {
         /// How many it takes.
         needed: usize,
     },
-    /// The model writes this hand no better than before.
+    /// The model writes this hand no better than before. This is also so when
+    /// all lines have the same text: a text cannot be learned and also be the
+    /// check of the learning.
     #[error("the model did not get better at this handwriting")]
     NoGain,
     /// The learned model writes, but too few of its letters can be read to
     /// measure them.
     #[error("the words the model writes in this handwriting cannot be read")]
     Unreadable,
+    /// The learned model has numbers that no model file can hold: its weights
+    /// are not finite, or the strokes are far too wide or too high.
+    #[error("the learned model is damaged")]
+    Damaged,
 }

@@ -44,7 +44,7 @@ pub struct Judgement {
 }
 
 /// When a text counts as right.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Limits {
     /// The score is below this.
     score: f32,
@@ -258,6 +258,18 @@ mod tests {
         ] {
             let found = Limits::FIRST.verdict(score, wrong);
             assert_eq!(found, verdict, "{score} {wrong}");
+        }
+    }
+
+    #[test]
+    fn the_second_look_is_stricter() {
+        for (score, wrong, verdict) in [
+            (0.9, 7.0, Verdict::Use),
+            (1.1, 7.0, Verdict::Ask),
+            (0.9, 2.0, Verdict::Ask),
+        ] {
+            assert_eq!(Limits::AGAIN.verdict(score, wrong), verdict);
+            assert_eq!(Limits::FIRST.verdict(score, wrong), Verdict::Use);
         }
     }
 

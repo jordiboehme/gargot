@@ -22,6 +22,8 @@ pub(crate) fn log_sum(v: &[f32]) -> f32 {
 
 /// `None` when `stop` was set. Asked at every point, as a line can be long.
 pub(crate) fn go_on(stop: &AtomicBool) -> Option<()> {
+    #[cfg(test)]
+    super::testing::count_point(stop);
     (!stop.load(Ordering::Relaxed)).then_some(())
 }
 

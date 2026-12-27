@@ -289,7 +289,8 @@ mod tests {
     use super::*;
     use crate::testing::{real_model, tiny};
     use crate::train::testing::{
-        largest_error, shortest_and_longest, slope, slowest_stop, speed, tiny_training, wavy_line,
+        largest_error, points_until_finished, shortest_and_longest, slope, slowest_stop, speed,
+        tiny_training, wavy_line,
     };
     use crate::writer::{Ink, InkPoint};
 
@@ -479,16 +480,18 @@ mod tests {
         }
     }
 
-    /// Not only between two lines: one can be long.
+    /// Not only between two lines: one can be long. Each cell goes there and
+    /// back.
     #[test]
-    fn a_line_can_be_stopped() {
+    fn a_line_can_be_stopped_at_every_point() {
         let w = Weights::of(&tiny(), "reader");
-        let mut line = wavy_line(5, 40_000, 1);
-        line.text.truncate(2);
-        let (whole, slowest) = slowest_stop(&[&line], |lines, stop| {
-            super::learn_step(&w, lines, 1, stop, &mut w.zeros_like()).map(drop)
+        let net = Net::new(&w);
+        let line = wavy_line(5, 30, 1);
+        let points = points_until_finished(|stop| {
+            net.line(&line, 1.0, stop, Some(&mut w.zeros_like()))
+                .map(drop)
         });
-        assert!(slowest < whole / 2, "{slowest:?} of {whole:?}");
+        assert!(points >= 4 * net.layers.len() * 30, "{points}");
     }
 
     #[test]

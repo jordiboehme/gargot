@@ -1,6 +1,7 @@
 //! What the tests of the learning steps share: the loss and the gradients
 //! PyTorch computes, made-up lines and a measurement.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -116,6 +117,33 @@ pub(crate) fn wavy_line(letters: usize, points: usize, seed: u64) -> Line {
             .collect(),
         steps: (0..points).map(step).collect(),
     }
+}
+
+thread_local! {
+    /// After so many more points `stop` is set.
+    static POINTS_LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// Called for every point a cell takes, there and back.
+pub(crate) fn count_point(stop: &AtomicBool) {
+    let left = POINTS_LEFT.get();
+    if left == 0 {
+        stop.store(true, Ordering::Relaxed);
+    }
+    POINTS_LEFT.set(left.saturating_sub(1));
+}
+
+/// Stops `learn` after every number of points, until it finishes, and says
+/// how many points that were. `learn` must stay on this thread. Counted and
+/// not timed, so a busy computer changes nothing.
+pub(crate) fn points_until_finished(learn: impl Fn(&AtomicBool) -> Option<()>) -> usize {
+    let finished = |points: &usize| {
+        POINTS_LEFT.set(*points);
+        let found = learn(&AtomicBool::new(false));
+        POINTS_LEFT.set(usize::MAX);
+        found.is_some()
+    };
+    (0..).find(finished).expect("it finishes")
 }
 
 /// How long `learn` takes for `lines`, and the longest it still goes on after

@@ -10,6 +10,10 @@ pub struct Control {
     done: AtomicUsize,
     /// How many steps there are; 0 while that is not known.
     of: AtomicUsize,
+    /// So many steps cancel the work, for tests that cannot depend on time;
+    /// 0 never does.
+    #[cfg(test)]
+    pub(crate) cancel_at: AtomicUsize,
 }
 
 impl Control {
@@ -44,6 +48,16 @@ impl Control {
 
     pub(crate) fn add(&self, steps: usize) {
         self.done.fetch_add(steps, Ordering::Relaxed);
+        #[cfg(test)]
+        self.cancel_when_due();
+    }
+
+    #[cfg(test)]
+    fn cancel_when_due(&self) {
+        let at = self.cancel_at.load(Ordering::Relaxed);
+        if at > 0 && self.done.load(Ordering::Relaxed) >= at {
+            self.cancel();
+        }
     }
 
     /// Whatever is left is not needed.
@@ -92,6 +106,8 @@ impl Stage<'_> {
     /// Whatever is left of this stage is not needed.
     pub(crate) fn finish(self) {
         self.control.done.fetch_max(self.end, Ordering::Relaxed);
+        #[cfg(test)]
+        self.control.cancel_when_due();
     }
 }
 
