@@ -5,6 +5,7 @@ mod cell;
 mod course;
 mod judge;
 mod learn;
+mod practice;
 mod reader;
 mod sample;
 #[cfg(test)]
@@ -14,6 +15,7 @@ mod writer;
 
 pub use judge::{Judgement, Verdict};
 pub use learn::{LearnOptions, Learned, Report};
+pub use practice::{practice, rare_letters};
 pub use sample::{Sample, Skip};
 
 /// Why training, or a step of it, did not finish.
