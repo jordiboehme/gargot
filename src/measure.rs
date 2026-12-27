@@ -2,6 +2,7 @@
 
 use crate::control::{Control, Stage};
 use crate::model::Model;
+use crate::net::Rng;
 use crate::phrase::{Piece, write_many};
 use crate::rounds::in_parallel;
 
@@ -71,14 +72,17 @@ impl Model {
             tries: 0,
         };
         for round in 0..ROUNDS {
-            let groups = WORDS.len().div_ceil(TOGETHER);
+            let words = words(round);
+            let groups: Vec<_> = words.chunks(TOGETHER).collect();
             let some = |i: usize| {
-                let words = &WORDS[i * TOGETHER..WORDS.len().min((i + 1) * TOGETHER)];
-                let found = measure_words(&self, words, round as u64, stage.control);
+                let words = groups[i];
+                let found = measure_words(&self, words, stage.control);
                 stage.add(words.len());
                 found
             };
-            let all: Option<Vec<_>> = in_parallel(0..groups, threads, &some).into_iter().collect();
+            let all: Option<Vec<_>> = in_parallel(0..groups.len(), threads, &some)
+                .into_iter()
+                .collect();
             for word in all.ok_or(MeasureError::Cancelled)?.into_iter().flatten() {
                 readable.tries += 1;
                 readable.passed += usize::from(word.passed);
@@ -95,6 +99,15 @@ impl Model {
     }
 }
 
+/// The words of a round, each with a seed that no other word of any round has.
+/// All are written after the same words, and with the same seed one bad start
+/// would spoil all of them.
+fn words(round: usize) -> Vec<(&'static str, u64)> {
+    let seed = |place: usize| Rng::derive(round as u64, place as u64);
+    let words = WORDS.iter().enumerate();
+    words.map(|(place, word)| (*word, seed(place))).collect()
+}
+
 /// The heights of the letters in a word.
 #[derive(Default)]
 struct Found {
@@ -103,19 +116,22 @@ struct Found {
     passed: bool,
 }
 
-/// Writes words side by side and measures their letters. `None` when `control`
-/// was cancelled.
-fn measure_words(m: &Model, words: &[&str], seed: u64, control: &Control) -> Option<Vec<Found>> {
+/// Writes words with their seeds side by side and measures their letters.
+/// `None` when `control` was cancelled.
+fn measure_words(m: &Model, words: &[(&str, u64)], control: &Control) -> Option<Vec<Found>> {
     let number = |c| m.alphabet().iter().position(|a| *a == c);
     // A text the model cannot write is empty here, and has no letters.
-    let text = |word: &&str| word.chars().map(number).collect::<Option<Vec<usize>>>();
-    let texts: Vec<Vec<usize>> = words.iter().map(|w| text(w).unwrap_or_default()).collect();
+    let text = |word: &str| word.chars().map(number).collect::<Option<Vec<usize>>>();
+    let texts: Vec<Vec<usize>> = words
+        .iter()
+        .map(|w| text(w.0).unwrap_or_default())
+        .collect();
     let each: Vec<&[usize]> = texts.iter().map(Vec::as_slice).collect();
-    let seeds = vec![seed; words.len()];
+    let seeds: Vec<u64> = words.iter().map(|w| w.1).collect();
     let pieces = write_many(m, &each, 1.3, &seeds, &control.stop)?;
     let all = words.iter().zip(&pieces);
     Some(
-        all.map(|(word, piece)| measure(word, piece, m.pass()))
+        all.map(|((word, _), piece)| measure(word, piece, m.pass()))
             .collect(),
     )
 }
@@ -179,6 +195,14 @@ mod tests {
     }
 
     #[test]
+    fn every_word_of_every_round_has_its_own_seed() {
+        let all: Vec<(&str, u64)> = (0..ROUNDS).flat_map(words).collect();
+        assert_eq!(all.len(), MOST_WORDS);
+        let seeds: std::collections::HashSet<u64> = all.iter().map(|w| w.1).collect();
+        assert_eq!(seeds.len(), MOST_WORDS);
+    }
+
+    #[test]
     fn the_heights_are_the_middle_values() {
         let found = heights(vec![9.0, 270.0, 260.0, 999.0, 280.0], vec![140.0; 5]);
         assert_eq!(found, Some((270.0, 140.0)));
@@ -222,6 +246,10 @@ mod tests {
             .measured(&control)
             .unwrap();
         println!("{readable:?} {:?}", mine.header());
+        // The number of threads changes nothing.
+        let again = Model::from_bytes(&mine.to_bytes()).unwrap();
+        let (again, same) = again.measure(3, Control::new().whole(MOST_WORDS)).unwrap();
+        assert_eq!((again.to_bytes(), same), (mine.to_bytes(), readable));
         assert_eq!(control.progress(), 1.0);
         for (found, expected) in [
             (mine.header().cap_height, m.header().cap_height),
