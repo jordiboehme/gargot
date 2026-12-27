@@ -3,9 +3,10 @@
 use super::TrainError;
 use super::adam::Adam;
 use super::learn::{Lines, Run, Step, mixed};
+use super::reader;
 use super::sample::Line;
 use super::weights::Weights;
-use super::{reader, writer};
+use super::writer::{self, Reward};
 use crate::model::Model;
 use crate::net::Rng;
 
@@ -47,16 +48,27 @@ pub(crate) const WRITER: Course = Course {
 };
 
 #[derive(Clone, Copy)]
-pub(crate) enum Network {
+pub(crate) enum Network<'a> {
     Reader,
-    Writer,
+    /// With the reward for readable writing, if there is one.
+    Writer(Option<&'a Reward>),
 }
 
-impl Network {
+/// How badly a network does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Loss {
+    /// All that the network learns to make small. It chooses the best round.
+    pub(crate) whole: f64,
+    /// The same without the reward, so that it can be compared with a
+    /// training that has another reward or none.
+    pub(crate) plain: f64,
+}
+
+impl Network<'_> {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Network::Reader => "reader",
-            Network::Writer => "writer",
+            Network::Writer(_) => "writer",
         }
     }
 
@@ -64,7 +76,7 @@ impl Network {
     fn plan(self) -> (Course, Step, u64) {
         match self {
             Network::Reader => (READER, Step::Reader, MIX_READER),
-            Network::Writer => (WRITER, Step::Writer, MIX_WRITER),
+            Network::Writer(_) => (WRITER, Step::Writer, MIX_WRITER),
         }
     }
 
@@ -74,8 +86,8 @@ impl Network {
         let (threads, stop) = (run.threads, &run.control.stop);
         let done = match self {
             Network::Reader => reader::learn_step(w, batch, threads, stop, &mut g).is_some(),
-            Network::Writer => {
-                writer::learn_step(w, batch, LIFT_WEIGHT, threads, stop, &mut g).is_some()
+            Network::Writer(reward) => {
+                writer::learn_step(w, batch, LIFT_WEIGHT, reward, threads, stop, &mut g).is_some()
             }
         };
         if done {
@@ -86,18 +98,29 @@ impl Network {
     }
 
     /// How badly it does with `lines`. Infinite when one of them has no loss.
-    fn loss(self, w: &Weights, lines: &[&Line], run: &Run) -> Result<f64, TrainError> {
+    fn loss(self, w: &Weights, lines: &[&Line], run: &Run) -> Result<Loss, TrainError> {
         let (threads, stop) = (run.threads, &run.control.stop);
+        let mean = |found: reader::Loss| {
+            if found.lines == lines.len() {
+                found.mean
+            } else {
+                f64::INFINITY
+            }
+        };
         let loss = match self {
-            Network::Reader => reader::loss(w, lines, threads, stop).map(|found| {
-                if found.lines == lines.len() {
-                    found.mean
-                } else {
-                    f64::INFINITY
-                }
+            Network::Reader => reader::loss(w, lines, threads, stop).map(|found| Loss {
+                whole: mean(found),
+                plain: mean(found),
             }),
-            Network::Writer => writer::loss(w, lines, threads, stop).map(|found| {
-                (found.pen + f64::from(LIFT_WEIGHT) * found.lift) / found.points as f64
+            Network::Writer(reward) => writer::loss(w, lines, reward, threads, stop).map(|found| {
+                let lift = f64::from(LIFT_WEIGHT) * found.lift;
+                let plain = (found.pen + lift) / found.points as f64;
+                let reading = reward.zip(found.reading);
+                let reading = reading.map_or(0.0, |(r, l)| f64::from(r.weight) * mean(l));
+                Loss {
+                    whole: plain + reading,
+                    plain,
+                }
             }),
         };
         loss.ok_or(TrainError::Cancelled)
@@ -161,8 +184,8 @@ fn rate(first: f64, step: usize, steps: usize) -> f32 {
 pub(crate) struct Kept<W> {
     pub(crate) weights: W,
     /// The loss of the weights at the start, and of these.
-    pub(crate) before: f64,
-    pub(crate) after: f64,
+    pub(crate) before: Loss,
+    pub(crate) after: Loss,
     /// How many rounds there were.
     pub(crate) rounds: usize,
 }
@@ -170,7 +193,7 @@ pub(crate) struct Kept<W> {
 impl<W> Kept<W> {
     /// An error when no round was better than the start.
     pub(crate) fn check_gain(self) -> Result<Self, TrainError> {
-        if self.after < self.before {
+        if self.after.whole < self.before.whole {
             Ok(self)
         } else {
             Err(TrainError::NoGain)
@@ -179,15 +202,21 @@ impl<W> Kept<W> {
 }
 
 /// Goes through the rounds of a course and keeps the weights with the lowest
-/// `loss`, which can be those of the `start`. A loss that is not finite never
-/// wins.
+/// whole `loss`, which can be those of the `start`. A loss that is not finite
+/// never wins.
 fn keep_best<W: Clone>(
     course: &Course,
     start: W,
-    loss: impl Fn(&W) -> Result<f64, TrainError>,
+    loss: impl Fn(&W) -> Result<Loss, TrainError>,
     mut round: impl FnMut(&mut W, usize) -> Result<(), TrainError>,
 ) -> Result<Kept<W>, TrainError> {
-    let loss = |w: &W| loss(w).map(|v| if v.is_finite() { v } else { f64::INFINITY });
+    let finite = |v: f64| if v.is_finite() { v } else { f64::INFINITY };
+    let loss = |w: &W| {
+        loss(w).map(|found| Loss {
+            whole: finite(found.whole),
+            plain: finite(found.plain),
+        })
+    };
     let before = loss(&start)?;
     let mut now = start.clone();
     let mut kept = Kept {
@@ -201,7 +230,7 @@ fn keep_best<W: Clone>(
         round(&mut now, kept.rounds)?;
         kept.rounds += 1;
         let found = loss(&now)?;
-        if found < kept.after {
+        if found.whole < kept.after.whole {
             best = kept.rounds;
             kept.after = found;
             kept.weights = now.clone();
@@ -238,9 +267,18 @@ mod tests {
         assert_ne!(texts(2), first);
     }
 
+    /// A loss without a reward.
+    fn plain(v: f64) -> Loss {
+        Loss { whole: v, plain: v }
+    }
+
     /// Goes through made-up losses, the first is the one before any round.
     /// The weights are the number of the round.
     fn rounds(losses: &[f64]) -> Kept<usize> {
+        rounds_of(&losses.iter().map(|v| plain(*v)).collect::<Vec<_>>())
+    }
+
+    fn rounds_of(losses: &[Loss]) -> Kept<usize> {
         let loss = |round: &usize| Ok(losses[*round]);
         let next = |w: &mut usize, round: usize| {
             assert_eq!(*w, round);
@@ -254,18 +292,37 @@ mod tests {
     fn the_best_round_is_kept() {
         let found = rounds(&[6.0, 5.0, 4.0, 3.0, 3.1, 3.2, 3.3, 1.0]);
         assert_eq!((found.rounds, found.weights), (6, 3));
-        assert_eq!((found.before, found.after), (6.0, 3.0));
+        assert_eq!((found.before, found.after), (plain(6.0), plain(3.0)));
+    }
+
+    #[test]
+    fn the_whole_loss_chooses_the_round_and_the_gain() {
+        let loss = |whole, plain| Loss { whole, plain };
+        let losses = [
+            loss(9.0, 2.0),
+            loss(8.0, 1.0),
+            loss(7.0, 3.0),
+            loss(7.5, 0.5),
+            loss(7.5, 0.5),
+            loss(7.5, 0.5),
+        ];
+        let found = rounds_of(&losses).check_gain().unwrap();
+        assert_eq!((found.rounds, found.weights), (5, 2));
+        assert_eq!((found.before, found.after), (losses[0], losses[2]));
     }
 
     #[test]
     fn a_loss_that_is_not_a_number_never_wins() {
         let bad = [f64::NAN, f64::NEG_INFINITY, f64::INFINITY];
         let found = rounds(&[2.0, bad[0], bad[1], 1.0, bad[0], bad[1], bad[2]]);
-        assert_eq!((found.rounds, found.weights, found.after), (6, 3, 1.0));
+        assert_eq!(
+            (found.rounds, found.weights, found.after),
+            (6, 3, plain(1.0))
+        );
         let found = rounds(&[2.0, bad[0], bad[1], bad[2]]);
-        assert_eq!((found.weights, found.after), (0, 2.0));
+        assert_eq!((found.weights, found.after), (0, plain(2.0)));
         let found = rounds(&[bad[0], 5.0, 6.0, 6.0, 6.0]);
-        assert_eq!((found.weights, found.after), (1, 5.0));
+        assert_eq!((found.weights, found.after), (1, plain(5.0)));
     }
 
     #[test]
@@ -273,7 +330,7 @@ mod tests {
         let losses: Vec<f64> = (0..40).map(|i| -f64::from(i)).collect();
         assert_eq!(rounds(&losses).rounds, 30);
         // The reader goes through all its rounds.
-        let loss = |round: &usize| Ok(*round as f64);
+        let loss = |round: &usize| Ok(plain(*round as f64));
         let next = |w: &mut usize, _| {
             *w += 1;
             Ok(())
@@ -285,8 +342,8 @@ mod tests {
     fn no_better_round_is_no_gain() {
         let kept = |weights, after| Kept {
             weights,
-            before: 2.0,
-            after,
+            before: plain(2.0),
+            after: plain(after),
             rounds: 3,
         };
         assert!(

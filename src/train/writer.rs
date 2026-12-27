@@ -5,8 +5,10 @@
 use std::sync::atomic::AtomicBool;
 
 use super::cell::{Cell, Layer, Trace, go_on, log_sum};
+use super::reader::{self, readable_step, share_of};
 use super::sample::Line;
 use super::weights::{Weights, share_lines};
+use crate::model::Model;
 use crate::net::sigmoid;
 use crate::writer::{look, side_by_side};
 
@@ -24,6 +26,89 @@ pub(crate) struct Loss {
     /// The binary cross entropy of the lifts, without its weight.
     pub lift: f64,
     pub points: usize,
+    /// How well the reader reads what the network would write, without the
+    /// weight of the reward. `None` without a reward.
+    pub reading: Option<reader::Loss>,
+}
+
+/// The reward for readable writing. At every point the network says what it
+/// expects next, and the reader reads all of that as one line. How badly it
+/// reads the text counts in the loss of the writer. The reader does not learn.
+pub(crate) struct Reward {
+    reader: reader::Net,
+    /// How much the mean loss of the reader counts.
+    pub weight: f32,
+}
+
+impl Reward {
+    /// The reward the reader of `m` gives. `None` when it counts nothing, so
+    /// that nothing is read then.
+    pub(crate) fn new(m: &Model, weight: f32) -> Option<Reward> {
+        (weight != 0.0).then(|| Reward {
+            reader: reader::Net::new(&Weights::of(m, "reader")),
+            weight,
+        })
+    }
+
+    /// The part of one of so many `lines` in the mean loss of the reader,
+    /// `Some(None)` when it cannot be read. `out` is what the network gave
+    /// for the line. Adds the gradient for it to `d`, times the weight.
+    /// `None` when `stop` was set meanwhile.
+    fn line(
+        &self,
+        line: &Line,
+        lines: usize,
+        out: &[f32],
+        stop: &AtomicBool,
+        d: Option<&mut [f32]>,
+    ) -> Option<Option<f64>> {
+        let size = out.len() / line.steps.len().max(1);
+        let outs = || out.chunks_exact(size.max(1));
+        let steps: Vec<[f32; 3]> = outs().map(expected).collect();
+        let share = share_of(line, lines);
+        let mut d_steps = vec![[0.0; 3]; if d.is_some() { steps.len() } else { 0 }];
+        let back = d.is_some().then_some(&mut d_steps[..]);
+        let by = self.weight * share as f32;
+        let found = readable_step(&self.reader, line, &steps, by, stop, back)?;
+        if let Some(d) = d.filter(|_| found.is_some()) {
+            let rows = outs().zip(d.chunks_exact_mut(size));
+            for ((out, d), (step, d_step)) in rows.zip(steps.iter().zip(&d_steps)) {
+                expected_back(out, *step, *d_step, d);
+            }
+        }
+        Some(found.map(|loss| share * loss))
+    }
+}
+
+/// The step the outputs `out` of a point expect: the mean of the mixtures by
+/// their weights, and the probability of the lift.
+fn expected(out: &[f32]) -> [f32; 3] {
+    let m = out.len() / 6;
+    let weights = softmax(&out[1..][..m]);
+    let mean = |kind: usize| -> f32 {
+        let means = &out[1 + kind * m..][..m];
+        weights.iter().zip(means).map(|(w, mean)| w * mean).sum()
+    };
+    [mean(1), mean(2), sigmoid(out[0])]
+}
+
+/// The way back of [`expected`], which gave `step`. Adds to `d` what the
+/// outputs did to the loss, `d_step` is for the step.
+fn expected_back(out: &[f32], step: [f32; 3], d_step: [f32; 3], d: &mut [f32]) {
+    let m = out.len() / 6;
+    d[0] += d_step[2] * step[2] * (1.0 - step[2]);
+    for (i, weight) in softmax(&out[1..][..m]).into_iter().enumerate() {
+        for k in 0..2 {
+            let mean = 1 + (1 + k) * m + i;
+            d[mean] += d_step[k] * weight;
+            d[1 + i] += d_step[k] * weight * (out[mean] - step[k]);
+        }
+    }
+}
+
+fn softmax(v: &[f32]) -> Vec<f32> {
+    let all = log_sum(v);
+    v.iter().map(|v| (v - all).exp()).collect()
 }
 
 /// The loss of `lines` without a gradient. `None` when `stop` was set
@@ -31,29 +116,33 @@ pub(crate) struct Loss {
 pub(crate) fn loss(
     w: &Weights,
     lines: &[&Line],
+    reward: Option<&Reward>,
     threads: usize,
     stop: &AtomicBool,
 ) -> Option<Loss> {
-    go(w, lines, 0.0, threads, stop, None)
+    go(w, lines, 0.0, reward, threads, stop, None)
 }
 
 /// The loss of `lines`. Adds to `g` the gradient of
-/// `(pen + lift_weight * lift) / points`. `None` when `stop` was set meanwhile.
+/// `(pen + lift_weight * lift) / points`, and of the `reward`: its weight times
+/// the mean loss of the reader. `None` when `stop` was set meanwhile.
 pub(crate) fn learn_step(
     w: &Weights,
     lines: &[&Line],
     lift_weight: f32,
+    reward: Option<&Reward>,
     threads: usize,
     stop: &AtomicBool,
     g: &mut Weights,
 ) -> Option<Loss> {
-    go(w, lines, lift_weight, threads, stop, Some(g))
+    go(w, lines, lift_weight, reward, threads, stop, Some(g))
 }
 
 fn go(
     w: &Weights,
     lines: &[&Line],
     lift_weight: f32,
+    reward: Option<&Reward>,
     threads: usize,
     stop: &AtomicBool,
     g: Option<&mut Weights>,
@@ -63,12 +152,14 @@ fn go(
     // What a point counts in the gradient: its pen step and its lift.
     let share = 1.0 / points.max(1) as f32;
     let shares = [share, share * lift_weight];
-    let one = |line: &Line, g: Option<&mut Weights>| net.line(line, shares, stop, g);
+    let reward = reward.map(|reward| (reward, lines.len()));
+    let one = |line: &Line, g: Option<&mut Weights>| net.line(line, shares, reward, stop, g);
     let all = share_lines(lines, threads, g, &one)?;
     Some(Loss {
-        pen: all.iter().map(|l| l[0]).sum(),
-        lift: all.iter().map(|l| l[1]).sum(),
+        pen: all.iter().map(|l| l.pen).sum(),
+        lift: all.iter().map(|l| l.lift).sum(),
         points,
+        reading: reward.map(|_| reader::Loss::of(all.iter().map(|l| l.reading))),
     })
 }
 
@@ -98,6 +189,15 @@ struct Passed {
     out: Vec<f32>,
 }
 
+/// The loss of one line: the sums over its points, and its part in the mean
+/// loss of the reader.
+#[derive(Default)]
+struct LineLoss {
+    pen: f64,
+    lift: f64,
+    reading: Option<f64>,
+}
+
 impl Net {
     fn new(w: &Weights) -> Net {
         Net {
@@ -110,25 +210,31 @@ impl Net {
         }
     }
 
-    /// The loss of the pen steps and of the lifts of one line. With `g`, adds
-    /// the gradient, in which they count as much as `shares` says. `None` when
-    /// `stop` was set meanwhile; then the gradient is not whole.
+    /// The loss of one line. With `g`, adds the gradient, in which the pen
+    /// steps and the lifts count as much as `shares` says. The `reward` is for
+    /// a mean over so many lines. `None` when `stop` was set meanwhile; then
+    /// the gradient is not whole.
     fn line(
         &self,
         line: &Line,
         shares: [f32; 2],
+        reward: Option<(&Reward, usize)>,
         stop: &AtomicBool,
         g: Option<&mut Weights>,
-    ) -> Option<[f64; 2]> {
+    ) -> Option<LineLoss> {
         let mut passed = self.forward(line, stop)?;
         let size = passed.out.len() / line.steps.len().max(1);
         let mut d = vec![0.0; if g.is_some() { passed.out.len() } else { 0 }];
         let mut ds = d.chunks_exact_mut(size.max(1));
-        let mut sum = [0.0; 2];
+        let mut sum = LineLoss::default();
         for (out, step) in passed.out.chunks_exact(size.max(1)).zip(&line.steps) {
             let found = point_loss(out, *step, ds.next().map(|d| (d, shares)));
-            sum[0] += f64::from(found[0]);
-            sum[1] += f64::from(found[1]);
+            sum.pen += f64::from(found[0]);
+            sum.lift += f64::from(found[1]);
+        }
+        if let Some((reward, lines)) = reward {
+            let d = g.is_some().then_some(&mut d[..]);
+            sum.reading = reward.line(line, lines, &passed.out, stop, d)?;
         }
         if let Some(g) = g {
             self.back(line, &mut passed, &d, stop, g)?;
@@ -346,14 +452,14 @@ mod tests {
     use super::*;
     use crate::testing::{real_model, tiny};
     use crate::train::testing::{
-        largest_error, points_until_finished, shortest_and_longest, slope, slowest_stop, speed,
-        tiny_training, wavy_line,
+        error, largest_error, points_until_finished, shortest_and_longest, slope, slowest_stop,
+        speed, tiny_training, wavy_line,
     };
 
     static NEVER: AtomicBool = AtomicBool::new(false);
 
     fn loss(w: &Weights, lines: &[&Line], threads: usize) -> Loss {
-        super::loss(w, lines, threads, &NEVER).unwrap()
+        super::loss(w, lines, None, threads, &NEVER).unwrap()
     }
 
     fn learn_step(
@@ -363,7 +469,18 @@ mod tests {
         threads: usize,
         g: &mut Weights,
     ) -> Loss {
-        super::learn_step(w, lines, lift_weight, threads, &NEVER, g).unwrap()
+        super::learn_step(w, lines, lift_weight, None, threads, &NEVER, g).unwrap()
+    }
+
+    fn rewarded_step(
+        w: &Weights,
+        lines: &[&Line],
+        lift_weight: f32,
+        reward: &Reward,
+        threads: usize,
+        g: &mut Weights,
+    ) -> Loss {
+        super::learn_step(w, lines, lift_weight, Some(reward), threads, &NEVER, g).unwrap()
     }
 
     #[test]
@@ -382,6 +499,93 @@ mod tests {
             println!("largest error {error:e}");
             assert!(error < 1e-4, "{error}");
         }
+    }
+
+    /// The reward alone, for the outputs of the writer.
+    #[test]
+    fn reward_gradients_match_pytorch() {
+        let (m, r) = (tiny(), tiny_training());
+        let net = Net::new(&Weights::of(&m, "writer"));
+        let reward = Reward::new(&m, r.reward.weight).unwrap();
+        let lines = r.lines();
+        let mut mean = 0.0;
+        for (line, expected) in lines.iter().zip(&r.reward.outputs) {
+            let out = net.forward(line, &NEVER).unwrap().out;
+            let mut d = vec![0.0; out.len()];
+            let go = |d| reward.line(line, lines.len(), &out, &NEVER, d).unwrap();
+            let found = go(Some(&mut d));
+            assert_eq!(found, go(None));
+            mean += found.unwrap();
+            let error = error(&d, expected);
+            println!("error {error:e}");
+            assert!(error < 1e-4, "{error}");
+        }
+        assert!((mean / r.reward.ctc - 1.0).abs() < 1e-5, "{mean}");
+    }
+
+    #[test]
+    fn rewarded_gradients_match_pytorch() {
+        let (m, r) = (tiny(), tiny_training());
+        let w = Weights::of(&m, "writer");
+        let reward = Reward::new(&m, r.reward.weight).unwrap();
+        let lines = r.lines();
+        let lines: Vec<&Line> = lines.iter().collect();
+        for threads in [1, 2, 8] {
+            let mut g = w.zeros_like();
+            let found = rewarded_step(&w, &lines, r.lift_weight, &reward, threads, &mut g);
+            let reading = found.reading.unwrap();
+            assert_eq!(reading.lines, 3);
+            assert!((reading.mean / r.reward.ctc - 1.0).abs() < 1e-5);
+            let without = Loss {
+                reading: None,
+                ..found
+            };
+            assert_eq!(without, loss(&w, &lines, threads));
+            let again = super::loss(&w, &lines, Some(&reward), threads, &NEVER);
+            assert_eq!(Some(found), again);
+            let error = largest_error(&g, &r.reward.gradients);
+            println!("largest error {error:e}");
+            assert!(error < 1e-4, "{error}");
+        }
+    }
+
+    /// Lines of very different length in one batch.
+    #[test]
+    fn the_rewarded_gradient_is_the_slope_of_the_loss() {
+        let m = tiny();
+        let w = Weights::of(&m, "writer");
+        let reward = Reward::new(&m, 3.0).unwrap();
+        let [short, _] = shortest_and_longest();
+        let lines = [short, wavy_line(5, 40, 1), wavy_line(5, 300, 2)];
+        let lines: Vec<&Line> = lines.iter().collect();
+        let mut g = w.zeros_like();
+        rewarded_step(&w, &lines, 1.0, &reward, 2, &mut g);
+        let found = slope(&w, &g, |w| {
+            let found = super::loss(w, &lines, Some(&reward), 2, &NEVER).unwrap();
+            let reading = found.reading.unwrap();
+            assert_eq!(reading.lines, 3);
+            (found.pen + found.lift) / found.points as f64 + 3.0 * reading.mean
+        });
+        assert!((found - 1.0).abs() < 1e-2, "{found}");
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_read_still_teaches_the_pen() {
+        let m = tiny();
+        let w = Weights::of(&m, "writer");
+        let reward = Reward::new(&m, 3.0).unwrap();
+        // Too few points for its letters.
+        let mut line = wavy_line(5, 3, 1);
+        line.text = vec![1, 2, 3, 4];
+        let (mut with, mut without) = (w.zeros_like(), w.zeros_like());
+        let found = rewarded_step(&w, &[&line], 1.0, &reward, 1, &mut with);
+        let plain = learn_step(&w, &[&line], 1.0, 1, &mut without);
+        assert_eq!(found.reading.unwrap().lines, 0);
+        assert_eq!((found.pen, found.lift), (plain.pen, plain.lift));
+        let numbers = |g: Weights| g.0.into_values().flat_map(|t| t.data).collect::<Vec<_>>();
+        let (with, without) = (numbers(with), numbers(without));
+        assert!(with.iter().any(|v| *v != 0.0));
+        assert_eq!(with, without);
     }
 
     /// The gradient of each line is for the mean over its own points.
@@ -534,6 +738,9 @@ mod tests {
             let found = learn_step(&w, lines, 1.0, 4, &mut g);
             assert_eq!((found.pen, found.lift, found.points), (0.0, 0.0, 0));
         }
+        let reward = Reward::new(&tiny(), 3.0).unwrap();
+        let found = rewarded_step(&w, &[&empty], 1.0, &reward, 4, &mut g);
+        assert_eq!((found.points, found.reading.unwrap().lines), (0, 0));
         assert!(g.0.values().flat_map(|t| &t.data).all(|v| *v == 0.0));
     }
 
@@ -541,24 +748,35 @@ mod tests {
     /// back.
     #[test]
     fn a_line_can_be_stopped_at_every_point() {
-        let w = Weights::of(&tiny(), "writer");
+        let m = tiny();
+        let w = Weights::of(&m, "writer");
         let net = Net::new(&w);
         let line = wavy_line(5, 30, 1);
-        let points = points_until_finished(|stop| {
-            net.line(&line, [1.0; 2], stop, Some(&mut w.zeros_like()))
-                .map(drop)
-        });
-        assert!(points >= 4 * 30, "{points}");
+        let points = |reward: Option<&Reward>| {
+            let reward = reward.map(|reward| (reward, 1));
+            points_until_finished(|stop| {
+                net.line(&line, [1.0; 2], reward, stop, Some(&mut w.zeros_like()))
+                    .map(drop)
+            })
+        };
+        let alone = points(None);
+        assert!(alone >= 4 * 30, "{alone}");
+        // The reader has two cells in each layer.
+        let read = points(Reward::new(&m, 3.0).as_ref()) - alone;
+        assert!(read >= 4 * m.header().reader_layers * 30, "{read}");
     }
 
     #[test]
     #[ignore = "needs the real model, and measures"]
     fn the_longest_lines_can_be_stopped() {
-        let w = Weights::of(&real_model().0, "writer");
+        let m = real_model().0;
+        let w = Weights::of(&m, "writer");
+        let reward = Reward::new(&m, 3.0);
         let [_, line] = shortest_and_longest();
         let threads = std::thread::available_parallelism().unwrap().get();
         let (_, slowest) = slowest_stop(&[&line; 16], |lines, stop| {
-            super::learn_step(&w, lines, 1.0, threads, stop, &mut w.zeros_like()).map(drop)
+            let mut g = w.zeros_like();
+            super::learn_step(&w, lines, 1.0, reward.as_ref(), threads, stop, &mut g).map(drop)
         });
         assert!(slowest.as_secs_f64() < 0.5, "{slowest:?}");
     }
@@ -566,9 +784,14 @@ mod tests {
     #[test]
     #[ignore = "needs the real model, and measures"]
     fn speed_of_a_step() {
-        let w = Weights::of(&real_model().0, "writer");
-        speed(&w, |w, lines, threads, g| {
-            learn_step(w, lines, 1.0, threads, g);
-        });
+        let m = real_model().0;
+        let w = Weights::of(&m, "writer");
+        for weight in [0.0, 3.0] {
+            println!("reward {weight}");
+            let reward = Reward::new(&m, weight);
+            speed(&w, |w, lines, threads, g| {
+                super::learn_step(w, lines, 1.0, reward.as_ref(), threads, &NEVER, g).unwrap();
+            });
+        }
     }
 }

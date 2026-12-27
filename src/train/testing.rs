@@ -23,6 +23,20 @@ pub(crate) struct Training {
     pub ctc: f64,
     pub gradients: BTreeMap<String, Vec<f32>>,
     pub adam: AdamSteps,
+    pub reward: Rewarded,
+}
+
+/// The same loss of the writer with the reward for readable writing.
+#[derive(Deserialize)]
+pub(crate) struct Rewarded {
+    pub weight: f32,
+    /// The mean loss of the reader for the expected steps, without the weight.
+    pub ctc: f64,
+    /// For each line the gradient of the reward alone, with its weight, for
+    /// the outputs of the writer.
+    pub outputs: Vec<Vec<f32>>,
+    /// The gradients of the whole loss.
+    pub gradients: BTreeMap<String, Vec<f32>>,
 }
 
 #[derive(Deserialize)]
@@ -57,15 +71,17 @@ fn length(v: impl Iterator<Item = f32>) -> f64 {
     v.map(|v| f64::from(v).powi(2)).sum::<f64>().sqrt()
 }
 
+/// The error of a gradient, as a share of its length.
+pub(crate) fn error(found: &[f32], expected: &[f32]) -> f64 {
+    assert_eq!(found.len(), expected.len());
+    let off = found.iter().zip(expected).map(|(a, b)| a - b);
+    length(off) / length(expected.iter().copied())
+}
+
 /// The largest error of a tensor in `g`, as a share of its length.
 pub(crate) fn largest_error(g: &Weights, expected: &BTreeMap<String, Vec<f32>>) -> f64 {
-    let error = |(name, t): (&String, &crate::model::Tensor)| {
-        let expected = &expected[name];
-        assert_eq!(t.data.len(), expected.len(), "{name}");
-        let off = t.data.iter().zip(expected).map(|(a, b)| a - b);
-        length(off) / length(expected.iter().copied())
-    };
-    let errors: Vec<f64> = g.0.iter().map(error).collect();
+    let errors = g.0.iter().map(|(name, t)| error(&t.data, &expected[name]));
+    let errors: Vec<f64> = errors.collect();
     assert!(!errors.is_empty() && errors.iter().all(|e| e.is_finite()));
     errors.into_iter().fold(0.0, f64::max)
 }

@@ -72,7 +72,12 @@ fn input(ink: &Ink) -> Vec<f32> {
 
 /// The `steps` (dx, dy, lift) without their size, one after the other.
 pub(crate) fn without_size(steps: &[[f32; 3]]) -> Vec<f32> {
-    let deviation = |k: usize| {
+    divided(steps, deviations(steps))
+}
+
+/// How much the `steps` differ in x and in y. 1 when they do not.
+pub(crate) fn deviations(steps: &[[f32; 3]]) -> [f32; 2] {
+    [0, 1].map(|k: usize| {
         let n = steps.len().max(1) as f32;
         let mean = steps.iter().map(|s| s[k]).sum::<f32>() / n;
         let variance = steps.iter().map(|s| (s[k] - mean).powi(2)).sum::<f32>() / n;
@@ -81,9 +86,12 @@ pub(crate) fn without_size(steps: &[[f32; 3]]) -> Vec<f32> {
         } else {
             variance.sqrt()
         }
-    };
-    let (sx, sy) = (deviation(0), deviation(1));
-    let step = |s: &[f32; 3]| [s[0] / sx, s[1] / sy, s[2]];
+    })
+}
+
+/// The `steps` divided by a size in x and in y, one after the other.
+pub(crate) fn divided(steps: &[[f32; 3]], [x, y]: [f32; 2]) -> Vec<f32> {
+    let step = |s: &[f32; 3]| [s[0] / x, s[1] / y, s[2]];
     steps.iter().flat_map(step).collect()
 }
 

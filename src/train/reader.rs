@@ -1,12 +1,13 @@
 //! The learning step of the network that reads: the CTC loss of lines and its
-//! gradient.
+//! gradient. Also how well it reads what the writer would do, which is the
+//! reward of the writer.
 
 use std::sync::atomic::AtomicBool;
 
 use super::cell::{Cell, Layer, Trace, log_sum};
 use super::sample::Line;
 use super::weights::{Weights, share_lines};
-use crate::reader::{lattice, log_add, log_softmax, sources, without_size};
+use crate::reader::{deviations, divided, lattice, log_add, log_softmax, sources, without_size};
 
 /// How well the network reads lines.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -18,6 +19,28 @@ pub(crate) struct Loss {
     /// How many lines have a finite loss. Only when these are all can `mean`
     /// be compared with another one.
     pub lines: usize,
+}
+
+impl Loss {
+    /// From the share of each line in the mean, `None` when its loss is not
+    /// finite.
+    pub(crate) fn of(lines: impl IntoIterator<Item = Option<f64>>) -> Loss {
+        let counted: Vec<f64> = lines.into_iter().flatten().collect();
+        Loss {
+            mean: if counted.is_empty() {
+                f64::INFINITY
+            } else {
+                counted.iter().sum()
+            },
+            lines: counted.len(),
+        }
+    }
+}
+
+/// How much the loss of a line counts in the mean over so many `lines`, for
+/// each letter.
+pub(crate) fn share_of(line: &Line, lines: usize) -> f64 {
+    1.0 / (lines * line.text.len().max(1)) as f64
 }
 
 /// The loss of `lines` without a gradient. `None` when `stop` was set
@@ -52,27 +75,49 @@ fn go(
 ) -> Option<Loss> {
     let net = Net::new(w);
     let one = |line: &Line, g: Option<&mut Weights>| {
-        // How much the loss of this line counts.
-        let share = 1.0 / (lines.len() * line.text.len().max(1)) as f64;
+        let share = share_of(line, lines.len());
         let found = net.line(line, share as f32, stop, g)?;
         Some(found.map(|loss| share * loss))
     };
-    let counted: Vec<f64> = share_lines(lines, threads, g, &one)?
-        .into_iter()
-        .flatten()
-        .collect();
-    Some(Loss {
-        mean: if counted.is_empty() {
-            f64::INFINITY
-        } else {
-            counted.iter().sum()
-        },
-        lines: counted.len(),
-    })
+    Some(Loss::of(share_lines(lines, threads, g, &one)?))
+}
+
+/// The CTC loss of the text of `line` for other `steps`, as many as it has:
+/// what the writer would do there. Not divided by the letters, `Some(None)`
+/// when it is not finite. Puts the gradient for the steps times `share` into
+/// `d_steps`; the network itself gets none. `None` when `stop` was set
+/// meanwhile.
+///
+/// The network sees the steps divided by the size of the real ones. So the
+/// size is a constant, and steps that are all too small stay too small.
+pub(crate) fn readable_step(
+    net: &Net,
+    line: &Line,
+    steps: &[[f32; 3]],
+    share: f32,
+    stop: &AtomicBool,
+    d_steps: Option<&mut [[f32; 3]]>,
+) -> Option<Option<f64>> {
+    let size = deviations(&line.steps);
+    let (mut layers, values, log_probs) = net.forward(divided(steps, size), stop)?;
+    let Some(found) = ctc(&log_probs, net.classes, &line.text) else {
+        return Some(None);
+    };
+    if let Some(d_steps) = d_steps {
+        let d = found.back(&log_probs, share);
+        let d = net.back(steps.len(), &mut layers, &values, &d, stop, None)?;
+        // The way back through the division.
+        d_steps.as_flattened_mut().copy_from_slice(&d);
+        for d in d_steps {
+            d[0] /= size[0];
+            d[1] /= size[1];
+        }
+    }
+    Some(Some(found.loss))
 }
 
 /// The reading network, ready to learn.
-struct Net {
+pub(crate) struct Net {
     /// Of each layer the cell that goes forward, and the one that goes from
     /// the end of a line to its start.
     layers: Vec<[Cell; 2]>,
@@ -93,7 +138,7 @@ fn backwards(v: &[f32], wide: usize) -> Vec<f32> {
 }
 
 impl Net {
-    fn new(w: &Weights) -> Net {
+    pub(crate) fn new(w: &Weights) -> Net {
         let layers = (0..)
             .take_while(|i| w.0.contains_key(&format!("reader.lstm.weight_ih_l{i}")))
             .map(|i| {
@@ -116,24 +161,27 @@ impl Net {
         stop: &AtomicBool,
         g: Option<&mut Weights>,
     ) -> Option<Option<f64>> {
-        let (mut layers, values, log_probs) = self.forward(line, stop)?;
+        let (mut layers, values, log_probs) = self.forward(without_size(&line.steps), stop)?;
         let Some(found) = ctc(&log_probs, self.classes, &line.text) else {
             return Some(None);
         };
         if let Some(g) = g {
-            let pairs = log_probs.iter().zip(&found.shares);
-            let d: Vec<f32> = pairs.map(|(p, own)| share * (p.exp() - own)).collect();
-            self.back(line.steps.len(), &mut layers, &values, &d, stop, g)?;
+            let d = found.back(&log_probs, share);
+            self.back(line.steps.len(), &mut layers, &values, &d, stop, Some(g))?;
         }
         Some(Some(found.loss))
     }
 
-    /// What each layer did, the outputs of the last one, and the log
-    /// probabilities of the classes for each point.
-    fn forward(&self, line: &Line, stop: &AtomicBool) -> Option<(Vec<Passed>, Vec<f32>, Vec<f32>)> {
-        let points = line.steps.len();
-        let mut values = without_size(&line.steps);
+    /// What each layer did with the `values`, three for each point, then the
+    /// outputs of the last one, and the log probabilities of the classes for
+    /// each point.
+    fn forward(
+        &self,
+        mut values: Vec<f32>,
+        stop: &AtomicBool,
+    ) -> Option<(Vec<Passed>, Vec<f32>, Vec<f32>)> {
         let mut wide = 3;
+        let points = values.len() / wide;
         let mut layers = Vec::with_capacity(self.layers.len());
         for cells in &self.layers {
             let turned = backwards(&values, wide);
@@ -159,8 +207,9 @@ impl Net {
         Some((layers, values, log_probs))
     }
 
-    /// Goes back through all layers and adds the gradient. `d` is for the
-    /// outputs before the softmax, `values` went into the last layer.
+    /// Goes back through all layers. With `g`, adds the gradient. `d` is for
+    /// the outputs before the softmax, `values` went into the last layer. The
+    /// result is for what went into the first one.
     fn back(
         &self,
         points: usize,
@@ -168,12 +217,14 @@ impl Net {
         values: &[f32],
         d: &[f32],
         stop: &AtomicBool,
-        g: &mut Weights,
-    ) -> Option<()> {
-        self.last.learn(points, d, values, g);
+        mut g: Option<&mut Weights>,
+    ) -> Option<Vec<f32>> {
+        if let Some(g) = g.as_deref_mut() {
+            self.last.learn(points, d, values, g);
+        }
         let mut d_values = vec![0.0; values.len()];
         self.last.back(points, d, &mut d_values);
-        for (layer, (cells, passed)) in self.layers.iter().zip(layers).enumerate().rev() {
+        for (cells, passed) in self.layers.iter().zip(layers).rev() {
             let n = cells[0].size();
             let mut below = vec![0.0; passed.inputs[0].len()];
             for (side, cell) in cells.iter().enumerate() {
@@ -184,9 +235,8 @@ impl Net {
                 }
                 let trace = &mut passed.traces[side];
                 cell.back(&dh, trace, stop)?;
-                cell.learn(points, trace, &passed.inputs[side], g);
-                if layer == 0 {
-                    continue;
+                if let Some(g) = g.as_deref_mut() {
+                    cell.learn(points, trace, &passed.inputs[side], g);
                 }
                 let wide = below.len() / points;
                 if side == 1 {
@@ -199,7 +249,7 @@ impl Net {
             }
             d_values = below;
         }
-        Some(())
+        Some(d_values)
     }
 }
 
@@ -209,6 +259,14 @@ struct Ctc {
     loss: f64,
     /// For each point, how much of the likelihood goes through each class.
     shares: Vec<f32>,
+}
+
+impl Ctc {
+    /// The gradient for the outputs before the softmax, times `share`.
+    fn back(&self, log_probs: &[f32], share: f32) -> Vec<f32> {
+        let pairs = log_probs.iter().zip(&self.shares);
+        pairs.map(|(p, own)| share * (p.exp() - own)).collect()
+    }
 }
 
 /// The CTC loss of `text` for the log probabilities of the `classes` at each

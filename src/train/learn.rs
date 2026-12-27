@@ -8,6 +8,7 @@ use super::course::{Kept, Network, READER, WRITER, train};
 use super::judge::{Judgement, Limits, judge_lines};
 use super::sample::{Line, Prepared, Scale, prepare};
 use super::weights::Weights;
+use super::writer::Reward;
 use super::{Sample, TrainError, Verdict, reader};
 use crate::control::{Control, Stage};
 use crate::measure::{MOST_WORDS, MeasureError, Readable};
@@ -20,6 +21,9 @@ use crate::rounds::in_parallel;
 const FEWEST_LINES: usize = 50;
 /// One line of this many is held back.
 const HELD_BACK: usize = 10;
+/// How much it counts for the network that writes whether its writing can be
+/// read. With 0 it learns only to move the pen as the person does.
+const READING_WEIGHT: f32 = 3.0;
 /// How learning goes on. [`LearnOptions::default`] is a good start.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LearnOptions {
@@ -71,9 +75,11 @@ pub struct Report {
     pub rounds: usize,
     /// How badly the model wrote this hand at the start: the loss for each
     /// point of the lines that were held back. Lower is better, and it can
-    /// be below zero.
+    /// be below zero. It is only about the pen: the network also learns to
+    /// write so that it can be read, but that is not in this number.
     pub before: f64,
-    /// The same for the new model.
+    /// The same for the new model. It can be higher than `before` when the
+    /// model got better at writing readable instead.
     pub after: f64,
     /// How many of its test words can be read.
     pub readable: Readable,
@@ -121,7 +127,7 @@ fn learn_with(
     lines.add(on_scale(&scale, &good), run.seed_for(HOLD_BACK));
     let m = learn_to_read(base, name, &scale, &lines, &run)?;
     let left_out = judge_again(&m, &unsure, &scale, look, &mut lines, &mut run)?;
-    let (m, writer) = learn_to_write(&m, &lines, &run)?;
+    let (m, writer) = learn_to_write(&m, &lines, READING_WEIGHT, &run)?;
     let m = set_limit(m, &lines.held, &run)?;
     let (model, readable) = measure(m, &run)?;
     control.finish();
@@ -132,8 +138,8 @@ fn learn_with(
         ask: count(Verdict::Ask),
         dropped: count(Verdict::Drop),
         rounds: writer.rounds,
-        before: writer.before,
-        after: writer.after,
+        before: writer.before.plain,
+        after: writer.after.plain,
         readable,
     };
     Ok(Learned { model, report })
@@ -231,13 +237,17 @@ fn judge_again(
     Ok(left_out)
 }
 
-/// Step 4: the model whose writer has learned the hand, and how that went.
+/// Step 4: the model whose writer has learned the hand, and how that went. The
+/// reader of `m` says how well its writing can be read, which counts as much as
+/// `reading` says.
 fn learn_to_write(
     m: &Model,
     lines: &Lines,
+    reading: f32,
     run: &Run,
 ) -> Result<(Model, Kept<Weights>), TrainError> {
-    let learned = train(Network::Writer, m, lines, run)?.check_gain()?;
+    let reward = Reward::new(m, reading);
+    let learned = train(Network::Writer(reward.as_ref()), m, lines, run)?.check_gain()?;
     let m = learned.weights.put_into(m);
     Ok((m.map_err(|_| TrainError::Damaged)?, learned))
 }
@@ -355,11 +365,12 @@ impl<'a> Run<'a> {
 
 /// How long it takes to judge a line, to learn to read it once, to find its
 /// score for the limit and to write a word. Measured with the Ductus model
-/// and 120 lines: the writer learned from a line in 66 ms.
-const JUDGE_TIME: f64 = 0.6;
-const READER_TIME: f64 = 0.7;
-const LIMIT_TIME: f64 = 0.4;
-const WORD_TIME: f64 = 0.7;
+/// and 120 lines: the writer learned from a line in 130 ms, with the reward
+/// for readable writing.
+const JUDGE_TIME: f64 = 0.4;
+const READER_TIME: f64 = 0.4;
+const LIMIT_TIME: f64 = 0.2;
+const WORD_TIME: f64 = 0.25;
 
 /// The lines to learn from, and those that are only looked at to see whether
 /// the learning helps. They are the same for both networks.
@@ -456,6 +467,7 @@ mod tests {
     use crate::measure::WORDS;
     use crate::testing::{real_model, tiny};
     use crate::train::testing::wavy_line;
+    use crate::train::writer;
 
     /// Lines the tiny model can learn from. Its reader reads nothing, so a
     /// person has checked them.
@@ -770,6 +782,37 @@ mod tests {
         assert!((header.mean[0] / scale.mean[0] / unit - 1.0).abs() < 1e-5);
         assert!((0.15..=1.0).contains(&model.pass()));
         assert!(Model::from_bytes(&model.to_bytes()).is_ok());
+    }
+
+    /// Two models that differ only in their readers learn to write the same
+    /// without the reward, and not with it.
+    #[test]
+    fn with_a_weight_of_zero_nothing_is_read() {
+        let m = tiny();
+        let mut other = Weights::of(&m, "reader");
+        other.get_mut("reader.fc.bias").data[1] += 2.0;
+        let other = other.put_into(&m).unwrap();
+        let prepared: Vec<Prepared> = good(50).iter().map(|s| prepare(&m, s).unwrap()).collect();
+        let prepared: Vec<&Prepared> = prepared.iter().collect();
+        let mut lines = Lines::default();
+        lines.add(on_scale(&Scale::of(&prepared), &prepared), 1);
+        let control = Control::new();
+        let run = Run::new(&LearnOptions::default().threads(2), &control, 50);
+        let go = |m: &Model, reading| {
+            let (m, kept) = learn_to_write(m, &lines, reading, &run).unwrap();
+            let reward = Reward::new(&m, reading);
+            let held: Vec<&Line> = lines.held.iter().collect();
+            let w = Weights::of(&m, "writer");
+            let found = writer::loss(&w, &held, reward.as_ref(), 2, &control.stop).unwrap();
+            let read = found.reading.map_or(0.0, |found| found.mean);
+            assert_eq!(read > 0.0, reading > 0.0);
+            let whole = kept.after.plain + f64::from(reading) * read;
+            assert!((kept.after.whole - whole).abs() < 1e-9, "{kept:?}");
+            w.0.into_values().flat_map(|t| t.data).collect::<Vec<_>>()
+        };
+        assert!(Reward::new(&m, 0.0).is_none());
+        assert!(go(&m, 0.0) == go(&other, 0.0));
+        assert!(go(&m, 3.0) != go(&other, 3.0));
     }
 
     #[test]
