@@ -2,7 +2,7 @@
 //! against its own text and against wrong ones.
 
 use super::sample::{Prepared, Scale, prepare_all};
-use super::{Sample, Skip, TrainError};
+use super::{LearnOptions, Sample, Skip, TrainError};
 use crate::control::{Control, Stage};
 use crate::measure::WORDS;
 use crate::model::Model;
@@ -18,6 +18,7 @@ const TOGETHER: usize = 4;
 
 /// What to do with a sample.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Verdict {
     /// The text is right, or [checked](Sample::checked): learn from it.
     Use,
@@ -32,6 +33,7 @@ pub enum Verdict {
 /// How one sample reads. Lower numbers are better. They can only be compared
 /// when all samples of the call have the same unit.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Judgement {
     /// The CTC loss per letter of the text. Infinite when the ink cannot
     /// hold the text, and for a skipped sample.
@@ -128,6 +130,10 @@ fn ink(line: &Prepared, scale: &Scale) -> Ink {
     }
 }
 
+/// What judges lines: [`judge_lines`].
+pub(crate) type Look<'a> = dyn Fn(&Model, &[&Prepared], &Scale, Limits, usize, Stage) -> Result<Vec<Judgement>, TrainError>
+    + 'a;
+
 /// Judges each line on `scale` with the reader of `m`, against the texts of
 /// the other lines. `stage` has one step for each line.
 pub(crate) fn judge_lines(
@@ -196,21 +202,33 @@ pub(crate) fn judge_lines(
 impl Model {
     /// Says for each sample whether its text is what the ink says, in the
     /// order of the samples. All samples of one call must have the same unit,
-    /// as they are brought to one size together. It can take a while;
-    /// `control` tells another thread how far it is, and stops it.
+    /// as they are brought to one size together. Of the `options` only the
+    /// threads count. It can take a while; `control` tells another thread how
+    /// far it is, and stops it.
     pub fn judge(
         &self,
         samples: &[Sample],
+        options: &LearnOptions,
         control: &Control,
+    ) -> Result<Vec<Judgement>, TrainError> {
+        self.judge_with(samples, options, control, &judge_lines)
+    }
+
+    fn judge_with(
+        &self,
+        samples: &[Sample],
+        options: &LearnOptions,
+        control: &Control,
+        look: &Look,
     ) -> Result<Vec<Judgement>, TrainError> {
         let prepared = prepare_all(self, samples);
         let lines: Vec<&Prepared> = prepared.iter().flatten().collect();
         // The unit of the strokes is unknown, so not the scale of the model.
         let scale = Scale::of(&lines);
-        let threads = std::thread::available_parallelism().map_or(1, usize::from);
         let stage = control.whole(lines.len());
-        let mut judged =
-            judge_lines(self, &lines, &scale, Limits::FIRST, threads, stage)?.into_iter();
+        let threads = options.thread_count();
+        let judged = look(self, &lines, &scale, Limits::FIRST, threads, stage)?;
+        let mut judged = judged.into_iter();
         let in_place = prepared.into_iter().map(|line| match line {
             Ok(_) => judged.next().expect("one for each line"),
             Err(skip) => Judgement {
@@ -242,7 +260,9 @@ mod tests {
 
     fn judge(samples: &[Sample]) -> Vec<Judgement> {
         let control = Control::new();
-        let found = tiny().judge(samples, &control).unwrap();
+        let found = tiny()
+            .judge(samples, &LearnOptions::default(), &control)
+            .unwrap();
         assert_eq!(control.progress(), 1.0);
         found
     }
@@ -455,11 +475,27 @@ mod tests {
     }
 
     #[test]
+    fn the_threads_of_the_options_count() {
+        let samples: Vec<Sample> = (0..9).map(|i| sample("abca", 40 + i)).collect();
+        let expected = judge(&samples);
+        for threads in [1, 3] {
+            let options = LearnOptions::default().threads(threads);
+            let look =
+                |m: &Model, lines: &[&Prepared], scale: &Scale, limits, found, stage: Stage| {
+                    assert_eq!(found, threads);
+                    judge_lines(m, lines, scale, limits, found, stage)
+                };
+            let found = tiny().judge_with(&samples, &options, &Control::new(), &look);
+            assert_eq!(found.unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn judging_can_be_cancelled() {
         let control = Control::new();
         control.cancel();
         for samples in [&[sample("abca", 40)][..], &[]] {
-            let found = tiny().judge(samples, &control);
+            let found = tiny().judge(samples, &LearnOptions::default(), &control);
             assert_eq!(found, Err(TrainError::Cancelled));
         }
     }
@@ -492,7 +528,9 @@ mod tests {
             .map(|(seed, text)| written(&m, text, seed as u64))
             .collect();
         samples[4].text = "Bring two cups of hot coffee".into();
-        let found = m.judge(&samples, &Control::new()).unwrap();
+        let found = m
+            .judge(&samples, &LearnOptions::default(), &Control::new())
+            .unwrap();
         for (s, j) in samples.iter().zip(&found) {
             println!("{:6.3} {:6.3} {:?} {}", j.score, j.wrong, j.verdict, s.text);
         }
@@ -534,7 +572,9 @@ mod tests {
         samples[swapped[9]].text = first;
 
         let started = std::time::Instant::now();
-        let found = m.judge(&samples, &Control::new()).unwrap();
+        let found = m
+            .judge(&samples, &LearnOptions::default(), &Control::new())
+            .unwrap();
         println!("judged in {:?}", started.elapsed());
         let (mut wrong_used, mut right_used) = (0, 0);
         for (i, (s, j)) in samples.iter().zip(&found).enumerate() {

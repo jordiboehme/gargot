@@ -27,7 +27,7 @@
 //!   `train::Sample`: its text and its pen strokes. At least 50 good lines are
 //!   needed, and more are better. `train::practice` gives sentences to copy.
 //! - Out comes a new model that writes in that hand, and a report: how many
-//!   lines were used, how many have a text that may be wrong, and how many test
+//!   lines were used, which samples were left out and why, and how many test
 //!   words can be read. The old model stays as it is.
 //!
 //! It takes minutes. Everything stays on the computer: this crate sends

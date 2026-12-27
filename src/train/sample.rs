@@ -17,8 +17,10 @@ const MOST_POINTS: usize = 2600;
 /// times larger.
 const JUMP: f64 = 20.0;
 
-/// One line that a person wrote by hand, and what it says.
-#[derive(Debug, Clone, PartialEq)]
+/// One line that a person wrote by hand, and what it says. Printed with
+/// `{:?}` it only tells how much there is, as both are private.
+#[derive(Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Sample {
     /// What was written.
     pub text: String,
@@ -33,8 +35,38 @@ pub struct Sample {
     pub checked: bool,
 }
 
+impl Sample {
+    /// A line with its text and its pen strokes, see the fields. The text does
+    /// not count as [checked](Self::checked).
+    pub fn new(text: impl Into<String>, strokes: Vec<Vec<[f64; 2]>>) -> Sample {
+        Sample {
+            text: text.into(),
+            strokes,
+            checked: false,
+        }
+    }
+
+    /// Sets whether the text is known to be right.
+    #[must_use]
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+}
+
+impl std::fmt::Debug for Sample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sample")
+            .field("letters", &self.text.chars().count())
+            .field("strokes", &self.strokes.len())
+            .field("points", &self.strokes.iter().map(Vec::len).sum::<usize>())
+            .field("checked", &self.checked)
+            .finish()
+    }
+}
+
 /// Why a sample cannot be learned from.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Skip {
     /// The model does not know these letters, each once.
@@ -57,8 +89,21 @@ pub enum Skip {
     Jumps,
 }
 
+/// Without the letters, unlike the message.
+impl std::fmt::Debug for Skip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Skip::UnknownLetters(_) => "UnknownLetters(..)",
+            Skip::TooShort => "TooShort",
+            Skip::NoInk => "NoInk",
+            Skip::TooLong => "TooLong",
+            Skip::Jumps => "Jumps",
+        })
+    }
+}
+
 /// A sample as the networks take it.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct Prepared {
     /// The numbers of the letters in the model's alphabet.
     pub text: Vec<usize>,
@@ -68,6 +113,8 @@ pub(crate) struct Prepared {
     pub points: Vec<[f32; 3]>,
     /// As in the sample.
     pub checked: bool,
+    /// Where it is among the samples: one place, and more for copies.
+    pub places: Vec<usize>,
 }
 
 /// Prepares all `samples` for the model `m`, in their order. Lines whose steps
@@ -76,13 +123,16 @@ pub(crate) fn prepare_all(m: &Model, samples: &[Sample]) -> Vec<Result<Prepared,
     let mut all: Vec<_> = samples.iter().map(|s| prepare(m, s)).collect();
     let sizes: Vec<[f64; 2]> = all.iter().flatten().map(size).collect();
     let most = largest(&sizes);
-    for line in &mut all {
+    for (i, line) in all.iter_mut().enumerate() {
         let jumps = |line: &Prepared| {
             let size = size(line);
             size[0] > most[0] || size[1] > most[1]
         };
         if line.as_ref().is_ok_and(jumps) {
             *line = Err(Skip::Jumps);
+        }
+        if let Ok(line) = line {
+            line.places = vec![i];
         }
     }
     all
@@ -141,6 +191,7 @@ pub(crate) fn prepare(m: &Model, s: &Sample) -> Result<Prepared, Skip> {
         text,
         points,
         checked: s.checked,
+        places: Vec::new(),
     })
 }
 
@@ -396,6 +447,27 @@ mod tests {
     }
 
     #[test]
+    fn a_sample_is_made_step_by_step() {
+        let made = Sample::new("abca", vec![wave(0, 10)]);
+        assert_eq!(made, sample("abca", vec![wave(0, 10)]));
+        let checked = made.clone().checked(true);
+        assert!(checked.checked && checked != made);
+        assert_eq!(checked.checked(false), made);
+    }
+
+    /// It can end up in a log.
+    #[test]
+    fn nothing_private_is_printed() {
+        let s = sample("zebra ü", vec![vec![[12.5, 34.5]; 3], vec![[56.5, 78.5]]]);
+        let told = format!("{s:?}");
+        let expected = "Sample { letters: 7, strokes: 2, points: 4, checked: false }";
+        assert_eq!(told, expected);
+        let skip = prepare(&tiny(), &s).unwrap_err();
+        assert_eq!(skip, Skip::UnknownLetters("zerü".into()));
+        assert_eq!(format!("{skip:?}"), "UnknownLetters(..)");
+    }
+
+    #[test]
     fn unknown_letters_are_named() {
         let go = |text| prepare(&tiny(), &sample(text, vec![wave(0, 10)])).unwrap_err();
         assert_eq!(go("ab ü"), Skip::UnknownLetters("ü".into()));
@@ -529,6 +601,7 @@ mod tests {
             text: Vec::new(),
             points,
             checked: false,
+            places: Vec::new(),
         };
         let first = line(vec![[1.0, 2.0, 0.0]]);
         let second = line(vec![[3.0, 8.0, 0.0], [5.0, 5.0, 1.0]]);
@@ -547,6 +620,7 @@ mod tests {
             text: Vec::new(),
             points: vec![[0.1, 0.0, 0.0]; 3],
             checked: false,
+            places: Vec::new(),
         };
         for lines in [&[&flat][..], &[]] {
             let normal = Scale::of(lines).normal(&flat);

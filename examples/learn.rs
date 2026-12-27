@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use gargot::train::{Judgement, LearnOptions, Learned, Report, Sample, Skip, TrainError, Verdict};
-use gargot::{Control, Model};
+use gargot::train::{LearnOptions, Learned, Report, Sample, Skip, TrainError, Verdict};
+use gargot::{Control, Model, Readable};
 use serde::Deserialize;
 
 const USAGE: &str = "usage: learn MODEL SAMPLES.json OUT.fchw [NAME]";
@@ -55,26 +55,62 @@ fn run(args: &[OsString]) -> Result<(), String> {
     let base = read_model(base)?;
     let samples = parse(&read(samples)?)?;
     let learned = learn(&base, name, &samples)?;
-    finish(&learned, &samples, out)
+    finish(&learned.model, &learned.report.into(), out)
 }
 
 /// Saves the model first, then says how it went.
-fn finish(learned: &Learned, samples: &[Sample], out: &Path) -> Result<(), String> {
-    let Learned { model, report } = learned;
+fn finish(model: &Model, went: &Went, out: &Path) -> Result<(), String> {
     let (path, not_out) = save_anywhere(out, &model.to_bytes())?;
-
     let saved = format!("The model is saved in {}", path.display());
-    tell(&format!("{}{saved}\n", summary(report)));
-    if report.used < samples.len() {
-        tell("Looking at the samples again\n");
-        // The new model knows the hand, so it says best which ones are wrong.
-        let judged = model.judge(samples, &Control::new());
-        let judged = judged
-            .map_err(|e| format!("{saved}, but the samples could not be looked at again: {e}"))?;
-        tell(&doubts(&judged));
-    }
+    tell(&format!("{}{saved}\n{}", summary(went), doubts(&went.bad)));
     // It is not where it should be, so this is still an error.
     not_out.map_or(Ok(()), |why| Err(format!("{why}\n{saved} instead")))
+}
+
+/// What is told about the learning.
+struct Went {
+    used: usize,
+    rounds: usize,
+    readable: Readable,
+    bad: Bad,
+}
+
+impl From<Report> for Went {
+    fn from(report: Report) -> Went {
+        Went {
+            used: report.used,
+            rounds: report.rounds,
+            readable: report.readable,
+            bad: Bad {
+                ask: report.ask,
+                dropped: report.dropped,
+                skipped: report.skipped,
+            },
+        }
+    }
+}
+
+/// The places of the samples that are not good to learn from, from 0 on.
+#[derive(Default)]
+struct Bad {
+    ask: Vec<usize>,
+    dropped: Vec<usize>,
+    skipped: Vec<(usize, Skip)>,
+}
+
+impl Bad {
+    fn of(verdicts: impl IntoIterator<Item = Verdict>) -> Bad {
+        let mut bad = Bad::default();
+        for (i, verdict) in verdicts.into_iter().enumerate() {
+            match verdict {
+                Verdict::Ask => bad.ask.push(i),
+                Verdict::Drop => bad.dropped.push(i),
+                Verdict::Skip(skip) => bad.skipped.push((i, skip)),
+                _ => {}
+            }
+        }
+        bad
+    }
 }
 
 /// The model is saved by now, so it does not matter if nobody reads this.
@@ -125,11 +161,7 @@ fn parse(json: &[u8]) -> Result<Vec<Sample>, String> {
             text,
             strokes,
             checked,
-        }) => Ok(Sample {
-            text,
-            strokes,
-            checked,
-        }),
+        }) => Ok(Sample::new(text, strokes).checked(checked)),
         Err(_) => Err(format!("sample {} must look like {FORM}", i + 1)),
     };
     all.into_iter().enumerate().map(sample).collect()
@@ -160,9 +192,10 @@ fn learn(base: &Model, name: &str, samples: &[Sample]) -> Result<Learned, String
         .map_err(|e| {
             let mut text = what_to_do(&e);
             if let TrainError::TooLittle { .. } = e
-                && let Ok(judged) = base.judge(samples, &Control::new())
+                && let Ok(judged) = base.judge(samples, &options, &Control::new())
             {
-                text = format!("{text}\n{}", doubts(&judged));
+                let bad = Bad::of(judged.into_iter().map(|j| j.verdict));
+                text = format!("{text}\n{}", doubts(&bad));
             }
             text.trim_end().to_owned()
         })
@@ -186,34 +219,35 @@ fn what_to_do(e: &TrainError) -> String {
     format!("{e}\n{advice}")
 }
 
-fn summary(r: &Report) -> String {
+fn summary(went: &Went) -> String {
     format!(
         "Lines used: {}\n\
-         Lines to look at, their text may be wrong: {}\n\
-         Lines left out, their text is wrong: {}\n\
+         Samples to look at, their text may be wrong: {}\n\
+         Samples left out, their text is wrong: {}\n\
          Rounds of learning: {}\n\
          Test words that can be read: {} of {}\n",
-        r.used, r.ask, r.dropped, r.rounds, r.readable.passed, r.readable.tries
+        went.used,
+        went.bad.ask.len(),
+        went.bad.dropped.len(),
+        went.rounds,
+        went.readable.passed,
+        went.readable.tries
     )
 }
 
 /// The numbers of the samples that are not good to learn from, and why. Never
 /// a letter of a text.
-fn doubts(judged: &[Judgement]) -> String {
-    let mut wrong = Vec::new();
+fn doubts(bad: &Bad) -> String {
+    let number = |i: &usize| (i + 1).to_string();
+    let mut wrong = [&bad.ask[..], &bad.dropped].concat();
+    wrong.sort();
+    let wrong: Vec<String> = wrong.iter().map(number).collect();
     let mut skipped: Vec<(String, Vec<String>)> = Vec::new();
-    for (i, judged) in judged.iter().enumerate() {
-        let number = (i + 1).to_string();
-        match &judged.verdict {
-            Verdict::Use => {}
-            Verdict::Ask | Verdict::Drop => wrong.push(number),
-            Verdict::Skip(skip) => {
-                let why = reason(skip);
-                match skipped.iter_mut().find(|(other, _)| *other == why) {
-                    Some((_, numbers)) => numbers.push(number),
-                    None => skipped.push((why, vec![number])),
-                }
-            }
+    for (i, skip) in &bad.skipped {
+        let why = reason(skip);
+        match skipped.iter_mut().find(|(other, _)| *other == why) {
+            Some((_, numbers)) => numbers.push(number(i)),
+            None => skipped.push((why, vec![number(i)])),
         }
     }
     let mut out = String::new();
@@ -326,9 +360,6 @@ fn save(out: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use std::path::PathBuf;
 
-    use gargot::Readable;
-    use gargot::train::Skip;
-
     use super::*;
 
     /// A folder of its own for a test, gone at its end.
@@ -379,11 +410,7 @@ mod tests {
     #[test]
     fn samples_are_read() {
         let found = parse(ONE).unwrap();
-        let expected = Sample {
-            text: "abca".into(),
-            strokes: vec![vec![[0.0, 0.0], [1.5, 2.0]]],
-            checked: false,
-        };
+        let expected = Sample::new("abca", vec![vec![[0.0, 0.0], [1.5, 2.0]]]);
         assert_eq!(found, [expected]);
         let checked = parse(br#"[{ "text": "a", "strokes": [], "checked": true }]"#).unwrap();
         assert!(checked[0].checked);
@@ -522,68 +549,57 @@ mod tests {
     fn the_model_is_saved_whatever_happens_to_out() {
         let folder = Folder::new("finish");
         let model = std::fs::read(tiny()).unwrap();
-        let learned = Learned {
-            model: Model::from_bytes(&model).unwrap(),
-            // Fewer than the samples, so it looks at them again.
-            report: Report { used: 1, ..REPORT },
-        };
-        let samples = parse(ONE).unwrap();
-        let samples = vec![samples[0].clone(); 2];
+        let model = Model::from_bytes(&model).unwrap();
         let out = folder.0.join("out.fchw");
-        finish(&learned, &samples, &out).unwrap();
-        let e = finish(&learned, &samples, &out).unwrap_err();
+        finish(&model, &went(), &out).unwrap();
+        let e = finish(&model, &went(), &out).unwrap_err();
         assert!(e.contains("exists already"), "{e}");
         assert!(e.ends_with("learned-1.fchw instead"), "{e}");
         assert_eq!(folder.names(), ["learned-1.fchw", "out.fchw"]);
         for name in folder.names() {
             let saved = std::fs::read(folder.0.join(name)).unwrap();
-            assert_eq!(saved, learned.model.to_bytes());
+            assert_eq!(saved, model.to_bytes());
         }
     }
 
-    const REPORT: Report = Report {
-        used: 60,
-        ask: 1,
-        dropped: 2,
-        rounds: 30,
-        before: 1.0,
-        after: 0.5,
-        readable: Readable {
-            passed: 62,
-            tries: 80,
-        },
-    };
+    fn went() -> Went {
+        Went {
+            used: 60,
+            rounds: 30,
+            readable: Readable {
+                passed: 62,
+                tries: 80,
+            },
+            bad: Bad::of([
+                Verdict::Use,
+                Verdict::Drop,
+                Verdict::Skip(Skip::UnknownLetters("ü".into())),
+                Verdict::Ask,
+                Verdict::Skip(Skip::Jumps),
+                Verdict::Drop,
+            ]),
+        }
+    }
 
     #[test]
     fn the_result_is_told_with_numbers_of_samples() {
         let expected = "Lines used: 60\n\
-            Lines to look at, their text may be wrong: 1\n\
-            Lines left out, their text is wrong: 2\n\
+            Samples to look at, their text may be wrong: 1\n\
+            Samples left out, their text is wrong: 2\n\
             Rounds of learning: 30\n\
             Test words that can be read: 62 of 80\n";
-        assert_eq!(summary(&REPORT), expected);
+        assert_eq!(summary(&went()), expected);
 
-        let judged = |verdict| Judgement {
-            score: 1.0,
-            wrong: 1.0,
-            verdict,
-        };
-        let skip = Skip::UnknownLetters("ü".into());
-        let all = [
-            Verdict::Use,
-            Verdict::Ask,
-            Verdict::Skip(skip),
-            Verdict::Drop,
-        ]
-        .map(judged);
-        let told = doubts(&all);
-        assert!(
-            told.contains("seems wrong in these samples in the file: 2, 4\n"),
-            "{told}"
-        );
-        assert!(told.contains("the model does not know: 3\n"), "{told}");
+        let told = doubts(&went().bad);
+        for expected in [
+            "seems wrong in these samples in the file: 2, 4, 6\n",
+            "the model does not know: 3\n",
+            "the strokes jump much farther than those of the other samples: 5\n",
+        ] {
+            assert!(told.contains(expected), "{told}");
+        }
         // Not even a letter of a text.
         assert!(!told.contains('ü'), "{told}");
-        assert_eq!(doubts(&all[..1]), "");
+        assert_eq!(doubts(&Bad::of([Verdict::Use])), "");
     }
 }

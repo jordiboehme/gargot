@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use super::course::{Kept, Network, READER, WRITER, train};
-use super::judge::{Judgement, Limits, judge_lines};
+use super::judge::{Limits, Look, judge_lines};
 use super::sample::{Line, Prepared, Scale, prepare_all};
 use super::weights::Weights;
 use super::writer::Reward;
-use super::{Sample, TrainError, Verdict, reader};
+use super::{Sample, Skip, TrainError, Verdict, reader};
 use crate::control::{Control, Stage};
 use crate::measure::{MOST_WORDS, MeasureError, Readable};
 use crate::model::Model;
@@ -50,10 +50,16 @@ impl LearnOptions {
         self.threads = Some(threads.max(1));
         self
     }
+
+    pub(super) fn thread_count(&self) -> usize {
+        let cores = || std::thread::available_parallelism().map_or(1, usize::from);
+        self.threads.unwrap_or_else(cores)
+    }
 }
 
 /// A model that writes in the hand of the samples.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Learned {
     /// The new model.
     pub model: Model,
@@ -61,18 +67,25 @@ pub struct Learned {
     pub report: Report,
 }
 
-/// How the learning went. Samples that nothing can learn from are not in any
-/// of the numbers; [`Model::judge`] says why. A sample that was given several
-/// times counts once.
+/// How the learning went.
+///
+/// The lists have the places of samples in the slice that was given to
+/// [`Model::learn`], from 0 on and in order. Samples with the same text and the
+/// same strokes are copies and one line: `used` counts it once, but the lists
+/// have the place of every copy. So `used` and the lengths of the lists add up
+/// to the number of samples only when there are no copies.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Report {
     /// How many lines the model learned from or was tested with.
     pub used: usize,
-    /// How many lines were left out because their text may be wrong. A person
-    /// can look at them, see [`Sample::checked`].
-    pub ask: usize,
-    /// How many lines were left out because their text is wrong.
-    pub dropped: usize,
+    /// The samples that were left out because their text may be wrong. A
+    /// person can look at them, see [`Sample::checked`].
+    pub ask: Vec<usize>,
+    /// The samples that were left out because their text is wrong.
+    pub dropped: Vec<usize>,
+    /// The samples that nothing can learn from, and why.
+    pub skipped: Vec<(usize, Skip)>,
     /// How many rounds the network that writes learned. The new model has an
     /// average of its weights over several rounds, as the weights of one round
     /// alone can write much worse than those of the next. `after` is about
@@ -119,10 +132,6 @@ impl Model {
     }
 }
 
-/// What judges lines: [`judge_lines`].
-type Look<'a> = dyn Fn(&Model, &[&Prepared], &Scale, Limits, usize, Stage) -> Result<Vec<Judgement>, TrainError>
-    + 'a;
-
 /// The steps of learning, in their order. `look` judges the lines in the
 /// first and the third one, `measure` is the last one.
 fn learn_with(
@@ -134,7 +143,14 @@ fn learn_with(
     look: &Look,
     measure: impl FnOnce(Model, &Run) -> Result<(Model, Readable), TrainError>,
 ) -> Result<Learned, TrainError> {
-    let prepared = without_copies(prepare_all(base, samples).into_iter().flatten());
+    let (mut prepared, mut skipped) = (Vec::new(), Vec::new());
+    for (i, line) in prepare_all(base, samples).into_iter().enumerate() {
+        match line {
+            Ok(line) => prepared.push(line),
+            Err(skip) => skipped.push((i, skip)),
+        }
+    }
+    let prepared = without_copies(prepared);
     let mut run = Run::new(options, control, prepared.len());
 
     let (good, unsure) = judge(base, &prepared, look, &mut run)?;
@@ -148,11 +164,17 @@ fn learn_with(
     let (model, readable) = measure(m, &run)?;
     control.finish();
 
-    let count = |verdict| left_out.iter().filter(|v| **v == verdict).count();
+    let places = |verdict| {
+        let of_it = left_out.iter().filter(|(_, found)| *found == verdict);
+        let mut places: Vec<usize> = of_it.flat_map(|(line, _)| line.places.clone()).collect();
+        places.sort();
+        places
+    };
     let report = Report {
         used: lines.learn.len() + lines.held.len(),
-        ask: count(Verdict::Ask),
-        dropped: count(Verdict::Drop),
+        ask: places(Verdict::Ask),
+        dropped: places(Verdict::Drop),
+        skipped,
         rounds: writer.rounds,
         before: writer.before.plain,
         after: writer.after.plain,
@@ -164,13 +186,17 @@ fn learn_with(
 /// Every line once. Lines with the same text and the same strokes are copies,
 /// wherever they are on the page. When a person checked one, all count as
 /// checked.
-fn without_copies(lines: impl Iterator<Item = Prepared>) -> Vec<Prepared> {
+fn without_copies(lines: Vec<Prepared>) -> Vec<Prepared> {
     let mut each: Vec<Prepared> = Vec::new();
     let mut places: HashMap<_, usize> = HashMap::new();
     for line in lines {
         let strokes: Vec<_> = line.points.iter().map(|p| p.map(f32::to_bits)).collect();
         match places.entry((line.text.clone(), strokes)) {
-            Entry::Occupied(place) => each[*place.get()].checked |= line.checked,
+            Entry::Occupied(place) => {
+                let first = &mut each[*place.get()];
+                first.checked |= line.checked;
+                first.places.extend(line.places);
+            }
             Entry::Vacant(place) => {
                 place.insert(each.len());
                 each.push(line);
@@ -229,15 +255,16 @@ fn learn_to_read(
 }
 
 /// Step 3: looks again at the `unsure` lines, with the reader that knows the
-/// hand now. The good ones join the `lines`. Gives the verdicts of the others.
-fn judge_again(
+/// hand now. The good ones join the `lines`. Gives the others and their
+/// verdicts.
+fn judge_again<'a>(
     m: &Model,
-    unsure: &[&Prepared],
+    unsure: &[&'a Prepared],
     scale: &Scale,
     look: &Look,
     lines: &mut Lines,
     run: &mut Run,
-) -> Result<Vec<Verdict>, TrainError> {
+) -> Result<Vec<(&'a Prepared, Verdict)>, TrainError> {
     let stage = run.stage(Step::JudgeAgain, unsure.len());
     let judged = look(m, unsure, scale, Limits::AGAIN, run.threads, stage)?;
     let (mut good, mut left_out) = (Vec::new(), Vec::new());
@@ -245,7 +272,7 @@ fn judge_again(
         if judged.verdict == Verdict::Use {
             good.push(*line);
         } else {
-            left_out.push(judged.verdict);
+            left_out.push((*line, judged.verdict));
         }
     }
     run.used += good.len();
@@ -347,10 +374,9 @@ impl<'a> Run<'a> {
 
     pub(super) fn new(options: &LearnOptions, control: &'a Control, all: usize) -> Run<'a> {
         control.start(Run::WHOLE);
-        let cores = || std::thread::available_parallelism().map_or(1, usize::from);
         Run {
             seed: options.seed,
-            threads: options.threads.unwrap_or_else(cores),
+            threads: options.thread_count(),
             control,
             all,
             // The best guess until they are judged.
@@ -495,6 +521,7 @@ mod tests {
     use crate::line::Options;
     use crate::measure::WORDS;
     use crate::testing::{real_model, tiny};
+    use crate::train::judge::Judgement;
     use crate::train::sample::prepare;
     use crate::train::testing::{late_points, wavy_line};
     use crate::train::writer;
@@ -533,6 +560,10 @@ mod tests {
         let learned = learn_with(&base, "mine", samples, options, &control, look, measure);
         assert_eq!(control.progress(), 1.0);
         learned.unwrap()
+    }
+
+    fn all_used(report: &Report) -> bool {
+        report.ask.is_empty() && report.dropped.is_empty() && report.skipped.is_empty()
     }
 
     const NONE: Readable = Readable {
@@ -616,7 +647,8 @@ mod tests {
         let options = LearnOptions::default().threads(2);
         let learned = learn_with(&base, "mine", &samples, &options, &control, &look, measure);
         let Learned { model, report } = learned.unwrap();
-        assert_eq!((report.used, report.ask, report.dropped), (80, 0, 0));
+        assert_eq!(report.used, 80);
+        assert!(all_used(&report));
         assert_ne!(reader(&model), reader(&base));
         let expected = [
             ("tiny".to_owned(), reader(&base), Limits::FIRST, 80),
@@ -700,7 +732,11 @@ mod tests {
             bad.strokes[0][point][0] = far;
             samples.insert(20, bad);
             let found = learn(&samples, &options);
-            assert_eq!(found.report, alone.report);
+            let expected = Report {
+                skipped: vec![(20, Skip::Jumps)],
+                ..alone.report.clone()
+            };
+            assert_eq!(found.report, expected);
             assert!(found.model.to_bytes() == alone.model.to_bytes());
         }
     }
@@ -738,7 +774,8 @@ mod tests {
         samples.insert(0, samples[8].clone());
         samples[0].checked = false;
         let report = learn(&samples, &LearnOptions::default().threads(2)).report;
-        assert_eq!((report.used, report.ask, report.dropped), (50, 0, 0));
+        assert_eq!(report.used, 50);
+        assert!(all_used(&report));
     }
 
     #[test]
@@ -803,7 +840,7 @@ mod tests {
         let mut lines = Lines::default();
         let left_out =
             judge_again(&m, &unsure, &scale, &judge_lines, &mut lines, &mut run).unwrap();
-        assert_eq!(left_out, [Verdict::Drop]);
+        assert_eq!(left_out, [(unsure[4], Verdict::Drop)]);
         assert_eq!((lines.learn.len(), lines.held.len()), (18, 2));
         assert_eq!(run.used, 80);
     }
@@ -822,7 +859,8 @@ mod tests {
         let m = tiny();
         let samples = good(60);
         let Learned { model, report } = learn(&samples, &LearnOptions::default().threads(2));
-        assert_eq!((report.used, report.ask, report.dropped), (60, 0, 0));
+        assert_eq!(report.used, 60);
+        assert!(all_used(&report));
         assert!((1..=30).contains(&report.rounds));
         assert!(report.after < report.before, "{report:?}");
         assert_eq!(model.name(), "mine");
@@ -887,15 +925,27 @@ mod tests {
     }
 
     #[test]
-    fn lines_that_are_not_good_are_counted() {
+    fn samples_that_are_not_good_are_in_the_report() {
         let mut samples = good(56);
         samples[5].checked = false;
         samples[9].text = "ab".into();
         // Too few points for the letters.
         samples[7].strokes[0].truncate(3);
+        // Copies: one that is used, and two of those that are not.
+        samples.extend([1, 7, 5].map(|i| samples[i].clone()));
+        samples.push(Sample::new("abcü", Vec::new()));
         let report = learn(&samples, &LearnOptions::default().threads(2)).report;
-        assert_eq!((report.used, report.ask + report.dropped), (53, 2));
-        assert!(report.dropped >= 1);
+        assert_eq!(report.used, 53);
+        // Which of the two the tiny model says about 5 does not matter.
+        let mut left_out = [&report.ask[..], &report.dropped].concat();
+        left_out.sort();
+        assert_eq!(left_out, [5, 7, 57, 58]);
+        assert!(report.ask.is_sorted() && report.dropped.is_sorted());
+        assert!([7, 57].iter().all(|i| report.dropped.contains(i)));
+        let skipped = [(9, Skip::TooShort), (59, Skip::UnknownLetters("ü".into()))];
+        assert_eq!(report.skipped, skipped);
+        // Nothing in it is private.
+        assert!(!format!("{report:?}").contains('ü'));
     }
 
     #[test]
