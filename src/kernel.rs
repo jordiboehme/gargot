@@ -89,87 +89,122 @@ impl Panels {
             "the sizes do not fit"
         );
         assert!(way.is_known(), "this processor cannot do it");
-        for (p, panel) in self.data.chunks_exact(self.cols).enumerate() {
-            let mut first = 0;
-            while first < rows {
-                let step = (rows - first).min(4);
-                let at = (first, p * WIDE);
-                match step {
-                    4 => self.add_rows::<4>(way, panel, x, y, at),
-                    3 => self.add_rows::<3>(way, panel, x, y, at),
-                    2 => self.add_rows::<2>(way, panel, x, y, at),
-                    _ => self.add_rows::<1>(way, panel, x, y, at),
-                }
-                first += step;
+        let mut row = 0;
+        while row < rows {
+            let step = (rows - row).min(4);
+            match step {
+                4 => self.add_rows::<4, 1>(way, row, x, y),
+                3 => self.add_rows::<3, 1>(way, row, x, y),
+                2 => self.add_rows::<2, 2>(way, row, x, y),
+                _ => self.add_rows::<1, 4>(way, row, x, y),
             }
+            row += step;
         }
     }
 
-    /// One panel times the `N` rows from `first` on, for the outputs from
-    /// `output` on.
-    fn add_rows<const N: usize>(
+    /// The `N` rows from `row` on, `P` panels at once. A processor starts
+    /// several multiplications before the first is done, so there must be
+    /// enough sums that do not wait for each other.
+    fn add_rows<const N: usize, const P: usize>(
         &self,
         way: Way,
-        panel: &Panel,
+        row: usize,
         x: &[f32],
         y: &mut [f32],
-        (first, output): (usize, usize),
     ) {
-        let rows: [&[f32]; N] =
-            std::array::from_fn(|r| &x[(first + r) * self.cols..][..panel.len()]);
-        let sums = match way {
-            // SAFETY: `add_product_by` checked that the processor knows NEON,
-            // and each row is as long as the panel.
-            #[cfg(target_arch = "aarch64")]
-            Way::Neon => unsafe { neon(panel, rows) },
-            // SAFETY: the same for AVX2 and FMA.
-            #[cfg(target_arch = "x86_64")]
-            Way::Avx2 => unsafe { avx2(panel, rows) },
-            Way::Plain => plain(panel, rows),
-        };
-        let wide = WIDE.min(self.outputs - output);
+        let size = self.cols;
+        let rows: [&[f32]; N] = std::array::from_fn(|r| &x[(row + r) * size..][..size]);
+        let count = self.data.len() / size;
+        let panel = |p: usize| &self.data[p * size..][..size];
+        let mut p = 0;
+        while p + P <= count {
+            let sums = products::<N, P>(way, std::array::from_fn(|i| panel(p + i)), rows);
+            self.add_sums(row, p, &sums, y);
+            p += P;
+        }
+        for p in p..count {
+            let sums = products::<N, 1>(way, [panel(p)], rows);
+            self.add_sums(row, p, &sums, y);
+        }
+    }
+
+    /// Adds the sums of `N` rows and `P` panels to their place in `y`.
+    fn add_sums<const N: usize, const P: usize>(
+        &self,
+        row: usize,
+        panel: usize,
+        sums: &[[[f32; WIDE]; P]; N],
+        y: &mut [f32],
+    ) {
         for (r, sums) in sums.iter().enumerate() {
-            let y = &mut y[(first + r) * self.outputs + output..][..wide];
-            for (y, sum) in y.iter_mut().zip(sums) {
+            let y = &mut y[(row + r) * self.outputs..][..self.outputs];
+            // The last panel can be wider than what is left of the row.
+            for (y, sum) in y[panel * WIDE..].iter_mut().zip(sums.as_flattened()) {
                 *y += sum;
             }
         }
     }
 }
 
+/// Every panel times every row. All must have the same length.
+fn products<const N: usize, const P: usize>(
+    way: Way,
+    panels: [&Panel; P],
+    rows: [&[f32]; N],
+) -> [[[f32; WIDE]; P]; N] {
+    let size = panels[0].len();
+    assert!(panels.iter().all(|p| p.len() == size) && rows.iter().all(|r| r.len() == size));
+    match way {
+        // SAFETY: the lengths were checked here, and `add_product_by` checked
+        // that the processor knows NEON.
+        #[cfg(target_arch = "aarch64")]
+        Way::Neon => unsafe { neon(panels, rows) },
+        // SAFETY: the same for AVX2 and FMA.
+        #[cfg(target_arch = "x86_64")]
+        Way::Avx2 => unsafe { avx2(panels, rows) },
+        Way::Plain => rows.map(|row| panels.map(|panel| plain(panel, row))),
+    }
+}
+
 /// Without `mul_add`: where the processor cannot do it, that is a slow call.
-fn plain<const N: usize>(panel: &Panel, x: [&[f32]; N]) -> [[f32; WIDE]; N] {
-    let mut sums = [[0.0; WIDE]; N];
-    for (i, weights) in panel.iter().enumerate() {
-        sums = std::array::from_fn(|r| {
-            let (sum, x) = (&sums[r], x[r][i]);
-            std::array::from_fn(|k| sum[k] + x * weights[k])
-        });
+fn plain(panel: &Panel, x: &[f32]) -> [f32; WIDE] {
+    let mut sums = [0.0; WIDE];
+    for (weights, x) in panel.iter().zip(x) {
+        for (sum, weight) in sums.iter_mut().zip(weights) {
+            *sum += x * weight;
+        }
     }
     sums
 }
 
 /// # Safety
-/// The processor must know NEON, and every row must be as long as `panel`.
+/// The processor must know NEON, and all panels and rows must have the same
+/// length.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn neon<const N: usize>(panel: &Panel, x: [&[f32]; N]) -> [[f32; WIDE]; N] {
+unsafe fn neon<const N: usize, const P: usize>(
+    panels: [&Panel; P],
+    x: [&[f32]; N],
+) -> [[[f32; WIDE]; P]; N] {
     use std::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
-    let mut sums = [[vdupq_n_f32(0.0); 4]; N];
-    for (i, weights) in panel.iter().enumerate() {
-        // SAFETY: 4 times 4 numbers are the 16 of `weights`.
-        let weights: [_; 4] =
-            std::array::from_fn(|k| unsafe { vld1q_f32(weights.as_ptr().add(4 * k)) });
-        for r in 0..N {
-            // SAFETY: `i` is below the length of the panel, and so of the row.
-            let x = vdupq_n_f32(unsafe { *x[r].get_unchecked(i) });
-            for k in 0..4 {
-                sums[r][k] = vfmaq_f32(sums[r][k], weights[k], x);
+    let mut sums = [[[vdupq_n_f32(0.0); 4]; P]; N];
+    for i in 0..panels[0].len() {
+        // SAFETY: `i` is below the length of all rows.
+        let x: [_; N] = std::array::from_fn(|r| vdupq_n_f32(unsafe { *x[r].get_unchecked(i) }));
+        for p in 0..P {
+            // SAFETY: `i` is below the length of all panels.
+            let weights = unsafe { panels[p].get_unchecked(i) }.as_ptr();
+            // SAFETY: 4 times 4 numbers are the 16 of these weights.
+            let weights: [_; 4] = std::array::from_fn(|k| unsafe { vld1q_f32(weights.add(4 * k)) });
+            for (sums, x) in sums.iter_mut().zip(&x) {
+                for (sum, weights) in sums[p].iter_mut().zip(&weights) {
+                    *sum = vfmaq_f32(*sum, *weights, *x);
+                }
             }
         }
     }
-    let mut out = [[0.0; WIDE]; N];
-    for (out, sums) in out.iter_mut().zip(&sums) {
+    let mut out = [[[0.0; WIDE]; P]; N];
+    for (out, sums) in out.as_flattened_mut().iter_mut().zip(sums.as_flattened()) {
         for (out, sum) in out.as_chunks_mut::<4>().0.iter_mut().zip(sums) {
             // SAFETY: `out` has room for 4 numbers.
             unsafe { vst1q_f32(out.as_mut_ptr(), *sum) };
@@ -179,29 +214,36 @@ unsafe fn neon<const N: usize>(panel: &Panel, x: [&[f32]; N]) -> [[f32; WIDE]; N
 }
 
 /// # Safety
-/// The processor must know AVX2 and FMA, and every row must be as long as
-/// `panel`.
+/// The processor must know AVX2 and FMA, and all panels and rows must have
+/// the same length.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn avx2<const N: usize>(panel: &Panel, x: [&[f32]; N]) -> [[f32; WIDE]; N] {
+unsafe fn avx2<const N: usize, const P: usize>(
+    panels: [&Panel; P],
+    x: [&[f32]; N],
+) -> [[[f32; WIDE]; P]; N] {
     use std::arch::x86_64::{
         _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps,
     };
-    let mut sums = [[_mm256_setzero_ps(); 2]; N];
-    for (i, weights) in panel.iter().enumerate() {
-        // SAFETY: 2 times 8 numbers are the 16 of `weights`.
-        let weights: [_; 2] =
-            std::array::from_fn(|k| unsafe { _mm256_loadu_ps(weights.as_ptr().add(8 * k)) });
-        for r in 0..N {
-            // SAFETY: `i` is below the length of the panel, and so of the row.
-            let x = _mm256_set1_ps(unsafe { *x[r].get_unchecked(i) });
-            for k in 0..2 {
-                sums[r][k] = _mm256_fmadd_ps(weights[k], x, sums[r][k]);
+    let mut sums = [[[_mm256_setzero_ps(); 2]; P]; N];
+    for i in 0..panels[0].len() {
+        // SAFETY: `i` is below the length of all rows.
+        let x: [_; N] = std::array::from_fn(|r| _mm256_set1_ps(unsafe { *x[r].get_unchecked(i) }));
+        for p in 0..P {
+            // SAFETY: `i` is below the length of all panels.
+            let weights = unsafe { panels[p].get_unchecked(i) }.as_ptr();
+            // SAFETY: 2 times 8 numbers are the 16 of these weights.
+            let weights: [_; 2] =
+                std::array::from_fn(|k| unsafe { _mm256_loadu_ps(weights.add(8 * k)) });
+            for (sums, x) in sums.iter_mut().zip(&x) {
+                for (sum, weights) in sums[p].iter_mut().zip(&weights) {
+                    *sum = _mm256_fmadd_ps(*weights, *x, *sum);
+                }
             }
         }
     }
-    let mut out = [[0.0; WIDE]; N];
-    for (out, sums) in out.iter_mut().zip(&sums) {
+    let mut out = [[[0.0; WIDE]; P]; N];
+    for (out, sums) in out.as_flattened_mut().iter_mut().zip(sums.as_flattened()) {
         for (out, sum) in out.as_chunks_mut::<8>().0.iter_mut().zip(sums) {
             // SAFETY: `out` has room for 8 numbers.
             unsafe { _mm256_storeu_ps(out.as_mut_ptr(), *sum) };
@@ -233,7 +275,7 @@ mod tests {
     }
 
     fn gives_the_product(way: Way) {
-        for outputs in [1, 15, 16, 17, 40] {
+        for outputs in [1, 15, 16, 17, 40, 70, 130] {
             for cols in [1, 3, 33] {
                 for rows in [1, 2, 3, 4, 5, 9] {
                     let (w, x, start) = case(outputs, cols, rows);
@@ -268,7 +310,7 @@ mod tests {
 
     #[test]
     fn rows_do_not_change_each_other() {
-        let (outputs, cols, rows) = (40, 33, 9);
+        let (outputs, cols, rows) = (100, 33, 10);
         let (w, x, start) = case(outputs, cols, rows);
         let panels = Panels::new(&w);
         for way in Way::all() {
