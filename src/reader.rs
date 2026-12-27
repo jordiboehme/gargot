@@ -19,27 +19,40 @@ pub(crate) struct Reading {
     pub at: Vec<usize>,
 }
 
-/// Reads `ink`, which should say `text` (numbers of the alphabet).
-pub(crate) fn read(m: &Model, ink: &Ink, text: &[usize]) -> Reading {
-    let log_probs = log_probs(m, ink);
-    match (score(&log_probs, text), places(&log_probs, text)) {
+/// Reads each try: ink, and the text it should say (numbers of the
+/// alphabet). A try reads the same whatever is read beside it.
+pub(crate) fn read_many(m: &Model, tries: &[(&Ink, &[usize])]) -> Vec<Reading> {
+    let inks: Vec<&Ink> = tries.iter().map(|t| t.0).collect();
+    let judge = |(log_probs, (_, text)): (Vec<Vec<f32>>, &(&Ink, &[usize]))| match (
+        score(&log_probs, text),
+        places(&log_probs, text),
+    ) {
         (score, Some(at)) if score.is_finite() => Reading { score, at },
         _ => Reading {
             score: f32::INFINITY,
             at: Vec::new(),
         },
-    }
+    };
+    log_probs(m, &inks)
+        .into_iter()
+        .zip(tries)
+        .map(judge)
+        .collect()
+}
+
+/// Reads one try.
+pub(crate) fn read(m: &Model, ink: &Ink, text: &[usize]) -> Reading {
+    read_many(m, &[(ink, text)]).swap_remove(0)
 }
 
 /// How well `ink` reads as each of the `texts`; lower is better.
 pub(crate) fn read_as(m: &Model, ink: &Ink, texts: &[Vec<usize>]) -> Vec<f32> {
-    let log_probs = log_probs(m, ink);
-    texts.iter().map(|t| score(&log_probs, t)).collect()
+    let log_probs = log_probs(m, &[ink]);
+    texts.iter().map(|t| score(&log_probs[0], t)).collect()
 }
 
-/// For every point the log probability of each class: 0 is "no letter
-/// here", then the letters of the alphabet.
-fn log_probs(m: &Model, ink: &Ink) -> Vec<Vec<f32>> {
+/// What the network gets of a try: its steps without their size.
+fn input(ink: &Ink) -> Vec<f32> {
     let points = &ink.points;
     let deviation = |of: fn(&crate::writer::InkPoint) -> f32| {
         let n = points.len().max(1) as f32;
@@ -52,35 +65,61 @@ fn log_probs(m: &Model, ink: &Ink) -> Vec<Vec<f32>> {
         }
     };
     let (sx, sy) = (deviation(|p| p.dx), deviation(|p| p.dy));
-    let mut values: Vec<Vec<f32>> = points
-        .iter()
-        .map(|p| vec![p.dx / sx, p.dy / sy, f32::from(u8::from(p.lift))])
-        .collect();
+    let step = |p: &crate::writer::InkPoint| [p.dx / sx, p.dy / sy, f32::from(u8::from(p.lift))];
+    points.iter().flat_map(step).collect()
+}
+
+/// For every point of each ink the log probability of each class: 0 is "no
+/// letter here", then the letters of the alphabet.
+fn log_probs(m: &Model, inks: &[&Ink]) -> Vec<Vec<Vec<f32>>> {
+    // The longest first: those that still go on are always the first rows.
+    let mut order: Vec<usize> = (0..inks.len()).collect();
+    order.sort_by_key(|i| std::cmp::Reverse(inks[*i].points.len()));
+    let lengths: Vec<usize> = order.iter().map(|i| inks[*i].points.len()).collect();
+    let mut values: Vec<Vec<f32>> = order.iter().map(|i| input(inks[*i])).collect();
+    let mut wide = 3;
     for layer in 0..m.header().reader_layers {
-        let run = |suffix: &str, backwards: bool| {
-            let cell = Cell::new(m, "reader.lstm", &format!("_l{layer}{suffix}"));
-            let mut state = cell.start();
-            let mut out = vec![Vec::new(); values.len()];
-            for step in 0..values.len() {
-                let i = if backwards {
-                    values.len() - 1 - step
-                } else {
-                    step
+        let cells = ["", "_reverse"]
+            .map(|suffix| Cell::new(m, "reader.lstm", &format!("_l{layer}{suffix}")));
+        let size = cells[0].size();
+        let mut out: Vec<Vec<f32>> = lengths.iter().map(|n| vec![0.0; n * 2 * size]).collect();
+        for (side, cell) in cells.iter().enumerate() {
+            let mut state = cell.start(inks.len());
+            for step in 0..lengths.first().copied().unwrap_or(0) {
+                let rows = lengths.partition_point(|n| *n > step);
+                state.truncate(rows, size);
+                // The second cell goes from the end of each ink to its start.
+                let at = |row: usize| {
+                    if side == 0 {
+                        step
+                    } else {
+                        lengths[row] - 1 - step
+                    }
                 };
-                cell.step(&values[i], &mut state);
-                out[i] = state.h.clone();
+                let input: Vec<f32> = (0..rows)
+                    .flat_map(|r| &values[r][at(r) * wide..][..wide])
+                    .copied()
+                    .collect();
+                cell.step(rows, &input, &mut state);
+                for (row, h) in state.h.chunks_exact(size).enumerate() {
+                    let to = (at(row) * 2 + side) * size;
+                    out[row][to..to + size].copy_from_slice(h);
+                }
             }
-            out
-        };
-        let (forward, backward) = (run("", false), run("_reverse", true));
-        values = forward
-            .into_iter()
-            .zip(backward)
-            .map(|(f, b)| [f, b].concat())
-            .collect();
+        }
+        (values, wide) = (out, 2 * size);
     }
     let last = Linear::new(m, "reader.fc");
-    values.iter().map(|v| log_softmax(last.run(v))).collect()
+    let mut found = vec![Vec::new(); inks.len()];
+    for ((i, n), values) in order.iter().zip(&lengths).zip(&values) {
+        let all = last.run(*n, values);
+        let classes = m.alphabet().len() + 1;
+        found[*i] = all
+            .chunks_exact(classes)
+            .map(|v| log_softmax(v.to_vec()))
+            .collect();
+    }
+    found
 }
 
 fn log_softmax(mut v: Vec<f32>) -> Vec<f32> {
@@ -207,13 +246,28 @@ mod tests {
     fn the_tiny_reader_matches_pytorch() {
         let (m, r) = (tiny(), tiny_reference());
         let ink = ink(&r.steps);
-        let found = log_probs(&m, &ink);
+        let found = log_probs(&m, &[&ink]).swap_remove(0);
         assert_eq!(found.len(), r.log_probs.len());
         for (a, b) in found.iter().flatten().zip(r.log_probs.iter().flatten()) {
             assert!((a - b).abs() < 1e-4, "{a} {b}");
         }
         let score = read(&m, &ink, &r.text).score;
         assert!((score - r.score).abs() < 1e-4, "{score} {}", r.score);
+    }
+
+    #[test]
+    fn side_by_side_reads_the_same() {
+        let (m, r) = (tiny(), tiny_reference());
+        // Not in the order of their lengths, and one without any ink.
+        let inks = [20, 50, 0, 3, 50].map(|n| ink(&r.steps[50 - n..]));
+        let texts: [&[usize]; 5] = [&[1, 2], &r.text, &[1], &[2], &[3, 3]];
+        let tries: Vec<_> = inks.iter().zip(texts).collect();
+        let together = read_many(&m, &tries);
+        assert_eq!(together.len(), 5);
+        for ((ink, text), found) in tries.iter().zip(&together) {
+            assert_eq!(*found, read(&m, ink, text), "{text:?}");
+        }
+        assert!(together[1].score.is_finite());
     }
 
     #[test]

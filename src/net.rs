@@ -1,102 +1,104 @@
-//! The arithmetic both networks share: a matrix times a vector, an LSTM
-//! cell, and the random numbers.
+//! The arithmetic both networks share: a layer, an LSTM cell, both for several
+//! rows at once, and the random numbers.
 
+use crate::kernel::Panels;
 use crate::model::{Model, Tensor};
-
-/// The numbers worked on at once.
-const BLOCK: usize = 16;
-
-/// The sum of the products of `a` and `b`. Written in blocks, so the
-/// compiler uses vector instructions. Not `mul_add`: without the FMA
-/// target feature (x64 builds) that calls a slow function per number.
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let (a_blocks, a_rest) = a.as_chunks::<BLOCK>();
-    let (b_blocks, b_rest) = b.as_chunks::<BLOCK>();
-    let rest: f32 = a_rest.iter().zip(b_rest).map(|(x, y)| x * y).sum();
-    let mut sums = [0.0; BLOCK];
-    for (x, y) in a_blocks.iter().zip(b_blocks) {
-        for i in 0..BLOCK {
-            sums[i] += x[i] * y[i];
-        }
-    }
-    rest + sums.iter().sum::<f32>()
-}
-
-impl Tensor {
-    /// Adds `self * x` to `y`.
-    pub(crate) fn add_product(&self, x: &[f32], y: &mut [f32]) {
-        debug_assert_eq!((x.len(), y.len()), (self.cols, self.rows));
-        for (row, y) in self.data.chunks_exact(self.cols).zip(y) {
-            *y += dot(row, x);
-        }
-    }
-}
 
 /// A layer `weight * x + bias`.
 pub(crate) struct Linear<'a> {
-    weight: &'a Tensor,
+    weight: &'a Panels,
     bias: &'a Tensor,
 }
 
 impl<'a> Linear<'a> {
     pub(crate) fn new(m: &'a Model, name: &str) -> Self {
         Self {
-            weight: m.tensor(&format!("{name}.weight")),
+            weight: m.panels(&format!("{name}.weight")),
             bias: m.tensor(&format!("{name}.bias")),
         }
     }
 
-    pub(crate) fn run(&self, x: &[f32]) -> Vec<f32> {
-        let mut y = self.bias.data.clone();
-        self.weight.add_product(x, &mut y);
+    /// The layer for each of the `rows` in `x`, row after row.
+    pub(crate) fn run(&self, rows: usize, x: &[f32]) -> Vec<f32> {
+        let mut y = self.bias.data.repeat(rows);
+        self.weight.add_product(rows, x, &mut y);
         y
     }
 }
 
 /// An LSTM cell: its weights, and the sum of its two biases.
 pub(crate) struct Cell<'a> {
-    input: &'a Tensor,
-    memory: &'a Tensor,
+    input: &'a Panels,
+    memory: &'a Panels,
     bias: Vec<f32>,
 }
 
-/// What an LSTM cell remembers between two steps.
-#[derive(Clone)]
+/// What an LSTM cell remembers between two steps, for several rows.
 pub(crate) struct CellState {
     pub h: Vec<f32>,
     c: Vec<f32>,
 }
 
+impl CellState {
+    /// Forgets the rows from `rows` on, each `size` long.
+    pub(crate) fn truncate(&mut self, rows: usize, size: usize) {
+        self.h.truncate(rows * size);
+        self.c.truncate(rows * size);
+    }
+
+    /// Forgets one row. The last one takes its place.
+    pub(crate) fn swap_remove(&mut self, row: usize, size: usize) {
+        swap_remove_row(&mut self.h, row, size);
+        swap_remove_row(&mut self.c, row, size);
+    }
+}
+
+/// Removes a row of `size` numbers. The last one takes its place.
+pub(crate) fn swap_remove_row(v: &mut Vec<f32>, row: usize, size: usize) {
+    let last = v.len() - size;
+    v.copy_within(last.., row * size);
+    v.truncate(last);
+}
+
 impl<'a> Cell<'a> {
     /// The cell whose tensors are `{prefix}.weight_ih{suffix}` and so on.
     pub(crate) fn new(m: &'a Model, prefix: &str, suffix: &str) -> Self {
-        let part = |name: &str| m.tensor(&format!("{prefix}.{name}{suffix}"));
-        let bias = part("bias_ih").data.iter().zip(&part("bias_hh").data);
+        let name = |part: &str| format!("{prefix}.{part}{suffix}");
+        let (a, b) = (m.tensor(&name("bias_ih")), m.tensor(&name("bias_hh")));
         Self {
-            input: part("weight_ih"),
-            memory: part("weight_hh"),
-            bias: bias.map(|(a, b)| a + b).collect(),
+            input: m.panels(&name("weight_ih")),
+            memory: m.panels(&name("weight_hh")),
+            bias: a.data.iter().zip(&b.data).map(|(a, b)| a + b).collect(),
         }
     }
 
-    pub(crate) fn start(&self) -> CellState {
-        let zeros = vec![0.0; self.memory.cols];
+    /// How many numbers it remembers for a row.
+    pub(crate) fn size(&self) -> usize {
+        self.bias.len() / 4
+    }
+
+    pub(crate) fn start(&self, rows: usize) -> CellState {
+        let zeros = vec![0.0; rows * self.size()];
         CellState {
             h: zeros.clone(),
             c: zeros,
         }
     }
 
-    /// One step. The gates lie in the order input, forget, cell, output.
-    pub(crate) fn step(&self, x: &[f32], state: &mut CellState) {
-        let mut gates = self.bias.clone();
-        self.input.add_product(x, &mut gates);
-        self.memory.add_product(&state.h, &mut gates);
-        let n = state.h.len();
-        for i in 0..n {
-            let kept = sigmoid(gates[n + i]) * state.c[i];
-            state.c[i] = kept + sigmoid(gates[i]) * gates[2 * n + i].tanh();
-            state.h[i] = sigmoid(gates[3 * n + i]) * state.c[i].tanh();
+    /// One step for each of the `rows` in `x`. The gates lie in the order
+    /// input, forget, cell, output.
+    pub(crate) fn step(&self, rows: usize, x: &[f32], state: &mut CellState) {
+        let mut gates = self.bias.repeat(rows);
+        self.input.add_product(rows, x, &mut gates);
+        self.memory.add_product(rows, &state.h, &mut gates);
+        let n = self.size();
+        let memory = state.h.chunks_exact_mut(n).zip(state.c.chunks_exact_mut(n));
+        for (gates, (h, c)) in gates.chunks_exact(4 * n).zip(memory) {
+            for i in 0..n {
+                let kept = sigmoid(gates[n + i]) * c[i];
+                c[i] = kept + sigmoid(gates[i]) * gates[2 * n + i].tanh();
+                h[i] = sigmoid(gates[3 * n + i]) * c[i].tanh();
+            }
         }
     }
 }
@@ -149,12 +151,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dot_takes_every_number() {
-        for n in [0, 1, 15, 16, 17, 40] {
-            let a: Vec<f32> = (0..n).map(|i| i as f32).collect();
-            let expected: f32 = a.iter().map(|v| 2.0 * v).sum();
-            assert_eq!(dot(&a, &vec![2.0; n]), expected, "{n}");
-        }
+    fn the_last_row_takes_the_place() {
+        let mut v = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        swap_remove_row(&mut v, 0, 2);
+        assert_eq!(v, [5.0, 6.0, 3.0, 4.0]);
+        swap_remove_row(&mut v, 1, 2);
+        assert_eq!(v, [5.0, 6.0]);
+        swap_remove_row(&mut v, 0, 2);
+        assert!(v.is_empty());
     }
 
     #[test]

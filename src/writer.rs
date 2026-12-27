@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use kurbo::Point;
 
 use crate::model::Model;
-use crate::net::{Cell, CellState, Linear, Rng, sigmoid};
+use crate::net::{Cell, CellState, Linear, Rng, sigmoid, swap_remove_row};
 
 /// No real pen step is near this, in standard units.
 const LARGEST_STEP: f32 = 1e4;
@@ -57,7 +57,7 @@ pub(crate) struct Writer<'a> {
     mixtures: usize,
 }
 
-/// What the network remembers between two steps.
+/// What the network remembers between two steps, for every text it writes.
 pub(crate) struct State {
     first: CellState,
     second: CellState,
@@ -80,44 +80,72 @@ impl<'a> Writer<'a> {
         }
     }
 
-    pub(crate) fn start(&self) -> State {
+    pub(crate) fn start(&self, rows: usize) -> State {
         State {
-            first: self.first.start(),
-            second: self.second.start(),
-            window: vec![0.0; self.letters],
-            kappa: vec![0.0; self.attention],
+            first: self.first.start(rows),
+            second: self.second.start(rows),
+            window: vec![0.0; rows * self.letters],
+            kappa: vec![0.0; rows * self.attention],
         }
     }
 
-    /// One step after the pen step `x` (dx, dy, lift): the raw output, and
-    /// how much each letter of `text` was looked at, with one more place at
-    /// the end for "past the text".
-    pub(crate) fn step(&self, text: &[usize], x: [f32; 3], s: &mut State) -> (Vec<f32>, Vec<f32>) {
-        self.first.step(&[&x[..], &s.window].concat(), &mut s.first);
-        let p = self.window.run(&s.first.h);
+    /// One step of each of the `texts` after its pen step in `x` (dx, dy,
+    /// lift): the raw outputs, text after text, and how much each letter of
+    /// a text was looked at, with one more place at the end for "past the
+    /// text".
+    pub(crate) fn step(
+        &self,
+        texts: &[&[usize]],
+        x: &[[f32; 3]],
+        s: &mut State,
+    ) -> (Vec<f32>, Vec<Vec<f32>>) {
+        let rows = texts.len();
+        let input = side_by_side(rows, &[x.as_flattened(), &s.window]);
+        self.first.step(rows, &input, &mut s.first);
+        let p = self.window.run(rows, &s.first.h);
+        let looked_at = texts
+            .iter()
+            .zip(p.chunks_exact(3 * self.attention))
+            .zip(s.kappa.chunks_exact_mut(self.attention))
+            .zip(s.window.chunks_exact_mut(self.letters))
+            .map(|(((text, p), kappa), window)| self.look(text, p, kappa, window))
+            .collect();
+        let input = side_by_side(rows, &[x.as_flattened(), &s.window, &s.first.h]);
+        self.second.step(rows, &input, &mut s.second);
+        let both = side_by_side(rows, &[&s.first.h, &s.second.h]);
+        (self.output.run(rows, &both), looked_at)
+    }
+
+    /// Moves the soft window over `text` by its parameters `p`.
+    fn look(&self, text: &[usize], p: &[f32], kappa: &mut [f32], window: &mut [f32]) -> Vec<f32> {
         let (height, rest) = p.split_at(self.attention);
         let (sharpness, advance) = rest.split_at(self.attention);
-        for (kappa, k) in s.kappa.iter_mut().zip(advance) {
+        for (kappa, k) in kappa.iter_mut().zip(advance) {
             *kappa += k.exp();
         }
         let phi: Vec<f32> = (1..=text.len() + 1)
             .map(|u| {
                 (0..self.attention)
                     .map(|i| {
-                        let away = s.kappa[i] - u as f32;
+                        let away = kappa[i] - u as f32;
                         height[i].exp() * (-sharpness[i].exp() * away * away).exp()
                     })
                     .sum()
             })
             .collect();
-        s.window.fill(0.0);
+        window.fill(0.0);
         for (letter, weight) in text.iter().zip(&phi) {
-            s.window[*letter] += weight;
+            window[*letter] += weight;
         }
-        self.second
-            .step(&[&x[..], &s.window, &s.first.h].concat(), &mut s.second);
-        let out = self.output.run(&[&s.first.h[..], &s.second.h].concat());
-        (out, phi)
+        phi
+    }
+
+    /// Forgets a text that is done. The last one takes its place.
+    fn swap_remove(&self, row: usize, s: &mut State) {
+        s.first.swap_remove(row, self.first.size());
+        s.second.swap_remove(row, self.second.size());
+        swap_remove_row(&mut s.window, row, self.letters);
+        swap_remove_row(&mut s.kappa, row, self.attention);
     }
 
     /// A pen step drawn from the network's output. A larger `bias` keeps
@@ -148,8 +176,108 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// Writes `text` (numbers of the alphabet) once. `None` when `cancel` was
-/// set meanwhile.
+/// Joins the first rows of all `parts`, then the second ones and so on.
+fn side_by_side(rows: usize, parts: &[&[f32]]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+    for row in 0..rows {
+        for part in parts {
+            let size = part.len() / rows;
+            out.extend_from_slice(&part[row * size..(row + 1) * size]);
+        }
+    }
+    out
+}
+
+/// A text that is being written.
+struct Try {
+    /// Its place among the texts.
+    index: usize,
+    points: Vec<InkPoint>,
+    rng: Rng,
+    /// For how many steps the network looked past the text.
+    past: usize,
+}
+
+impl Try {
+    /// Takes one pen step. False when the text is done.
+    fn go_on(&mut self, x: [f32; 3], phi: &[f32]) -> bool {
+        // Only a senseless model gets here. What it wrote so far is kept.
+        if !x.iter().all(|v| v.abs() < LARGEST_STEP) {
+            return false;
+        }
+        let letters = phi.len() - 1;
+        let most = phi[..letters].iter().enumerate();
+        let Some((letter, most)) = most.max_by(|a, b| a.1.total_cmp(b.1)) else {
+            return false;
+        };
+        self.points.push(InkPoint {
+            dx: x[0],
+            dy: x[1],
+            lift: x[2] > 0.5,
+            letter,
+        });
+        self.past = if phi[letters] > *most {
+            self.past + 1
+        } else {
+            0
+        };
+        if self.past == 3 {
+            self.points.truncate(self.points.len() - 2);
+            return false;
+        }
+        self.points.len() < 40 * letters + 200
+    }
+}
+
+/// Writes each of the `texts` (numbers of the alphabet) once, with its own
+/// seed. A text comes out the same whatever is written beside it. `None` when
+/// `cancel` was set meanwhile.
+pub(crate) fn write_many(
+    m: &Model,
+    texts: &[&[usize]],
+    bias: f32,
+    seeds: &[u64],
+    cancel: &AtomicBool,
+) -> Option<Vec<Ink>> {
+    let mut done: Vec<Ink> = texts.iter().map(|_| Ink { points: Vec::new() }).collect();
+    let all = texts.iter().zip(seeds).enumerate();
+    let mut tries: Vec<Try> = all
+        .filter(|(_, (text, _))| !text.is_empty())
+        .map(|(index, (_, seed))| Try {
+            index,
+            points: Vec::new(),
+            rng: Rng::new(*seed),
+            past: 0,
+        })
+        .collect();
+    let writer = Writer::new(m);
+    let mut state = writer.start(tries.len());
+    let mut texts: Vec<&[usize]> = tries.iter().map(|t| texts[t.index]).collect();
+    let mut x = vec![[0.0; 3]; tries.len()];
+    while !tries.is_empty() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (out, looked_at) = writer.step(&texts, &x, &mut state);
+        let size = out.len() / tries.len();
+        // From the last to the first, as the last takes the place of one
+        // that is done.
+        for row in (0..tries.len()).rev() {
+            let out = &out[row * size..(row + 1) * size];
+            x[row] = writer.draw(out, bias, &mut tries[row].rng);
+            if !tries[row].go_on(x[row], &looked_at[row]) {
+                let finished = tries.swap_remove(row);
+                done[finished.index].points = finished.points;
+                texts.swap_remove(row);
+                x.swap_remove(row);
+                writer.swap_remove(row, &mut state);
+            }
+        }
+    }
+    Some(done)
+}
+
+/// Writes one text.
 pub(crate) fn write(
     m: &Model,
     text: &[usize],
@@ -157,49 +285,13 @@ pub(crate) fn write(
     seed: u64,
     cancel: &AtomicBool,
 ) -> Option<Ink> {
-    let mut points = Vec::new();
-    if text.is_empty() {
-        return Some(Ink { points });
-    }
-    let writer = Writer::new(m);
-    let mut state = writer.start();
-    let mut rng = Rng::new(seed);
-    let mut x = [0.0; 3];
-    let mut past = 0;
-    while points.len() < 40 * text.len() + 200 {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        let (out, phi) = writer.step(text, x, &mut state);
-        x = writer.draw(&out, bias, &mut rng);
-        // Only a senseless model gets here. What it wrote so far is kept.
-        if !x.iter().all(|v| v.abs() < LARGEST_STEP) {
-            break;
-        }
-        let (end, letters) = phi.split_last()?;
-        let (letter, most) = letters
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))?;
-        points.push(InkPoint {
-            dx: x[0],
-            dy: x[1],
-            lift: x[2] > 0.5,
-            letter,
-        });
-        past = if end > most { past + 1 } else { 0 };
-        if past == 3 {
-            points.truncate(points.len() - 2);
-            break;
-        }
-    }
-    Some(Ink { points })
+    write_many(m, &[text], bias, &[seed], cancel)?.pop()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{real_model, tiny, tiny_reference};
+    use crate::testing::{real_model, senseless, tiny, tiny_reference};
 
     fn largest_difference(a: &[f32], b: &[f32]) -> f32 {
         assert_eq!(a.len(), b.len());
@@ -213,11 +305,11 @@ mod tests {
     fn the_tiny_writer_matches_pytorch() {
         let (m, r) = (tiny(), tiny_reference());
         let writer = Writer::new(&m);
-        let mut state = writer.start();
+        let mut state = writer.start(1);
         for (i, x) in r.steps.iter().enumerate() {
-            let (out, phi) = writer.step(&r.text, *x, &mut state);
+            let (out, phi) = writer.step(&[&r.text], &[*x], &mut state);
             assert!(largest_difference(&out, &r.out[i]) < 1e-4, "step {i}");
-            assert!(largest_difference(&phi, &r.phi[i]) < 1e-4, "step {i}");
+            assert!(largest_difference(&phi[0], &r.phi[i]) < 1e-4, "step {i}");
         }
     }
 
@@ -227,6 +319,26 @@ mod tests {
         let go = |seed| write(&m, &[1, 2, 3], 1.0, seed, &AtomicBool::new(false)).unwrap();
         assert_eq!(go(5), go(5));
         assert_ne!(go(5), go(6));
+    }
+
+    /// These texts take different numbers of steps, so some end while others
+    /// go on.
+    #[test]
+    fn side_by_side_writes_the_same() {
+        let go = AtomicBool::new(false);
+        let texts: [&[usize]; 5] = [&[1, 2, 3], &[2], &[], &[1, 2, 0, 3], &[3, 3]];
+        for m in [tiny(), senseless()] {
+            let together = write_many(&m, &texts, 0.8, &[0, 1, 2, 3, 4], &go).unwrap();
+            assert_eq!(together.len(), 5);
+            for (seed, (text, ink)) in texts.iter().zip(&together).enumerate() {
+                let alone = write(&m, text, 0.8, seed as u64, &go).unwrap();
+                assert_eq!(*ink, alone, "{text:?}");
+            }
+        }
+        let long = write_many(&tiny(), &texts, 0.8, &[0, 1, 2, 3, 4], &go).unwrap();
+        let mut lengths: Vec<usize> = long.iter().map(|i| i.points.len()).collect();
+        lengths.dedup();
+        assert!(lengths.len() > 2, "{lengths:?}");
     }
 
     #[test]
@@ -283,7 +395,7 @@ mod tests {
             .map(|c| m.alphabet().iter().position(|a| *a == c).unwrap())
             .collect();
         let writer = Writer::new(&m);
-        let mut state = writer.start();
+        let mut state = writer.start(1);
         let mut found = Vec::new();
         for i in 0..300 {
             let t = f64::from(i);
@@ -292,7 +404,7 @@ mod tests {
                 (t * 0.61).cos(),
                 f64::from(u8::from(i % 17 == 0)),
             ];
-            found.extend(writer.step(&text, x.map(|v| v as f32), &mut state).0);
+            found.extend(writer.step(&[&text], &[x.map(|v| v as f32)], &mut state).0);
         }
         assert_eq!(found.len(), 36_300);
         let off = largest_difference(&found, &expected);

@@ -24,7 +24,7 @@
 mod capitals;
 mod checkpoint;
 mod control;
-#[allow(unsafe_code, dead_code)]
+#[allow(unsafe_code)]
 mod kernel;
 mod letters;
 mod line;

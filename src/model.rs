@@ -7,9 +7,12 @@
 //! writes it. Another model in this format can take its place.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::kernel::Panels;
 
 const MAGIC: &[u8; 4] = b"FCHW";
 const FORMAT_VERSION: u32 = 1;
@@ -102,6 +105,9 @@ pub struct Model {
     header: Header,
     alphabet: Vec<char>,
     tensors: HashMap<String, Tensor>,
+    /// The same tensors as the networks use them, each made when it is first
+    /// needed.
+    panels: HashMap<String, OnceLock<Panels>>,
 }
 
 /// Only its name: the networks have millions of numbers.
@@ -172,9 +178,11 @@ impl Model {
             }
             tensors.insert(name, Tensor { rows, cols, data });
         }
+        let panels = tensors.keys().map(|k| (k.clone(), OnceLock::new()));
         Ok(Model {
             header,
             alphabet,
+            panels: panels.collect(),
             tensors,
         })
     }
@@ -236,6 +244,11 @@ impl Model {
     /// One of the tensors [`Header::needed`] names.
     pub(crate) fn tensor(&self, name: &str) -> &Tensor {
         &self.tensors[name]
+    }
+
+    /// The same tensor, ready to be multiplied.
+    pub(crate) fn panels(&self, name: &str) -> &Panels {
+        self.panels[name].get_or_init(|| Panels::new(self.tensor(name)))
     }
 }
 
