@@ -30,7 +30,7 @@ impl Model {
         Model::assemble(header, |name, rows, cols| {
             match name.strip_prefix("writer.") {
                 Some(name) => writer.tensor(name, rows, cols),
-                None => Ok(self.tensor(name).data.clone()),
+                None => Ok(self.numbers(name)),
             }
         })
     }
@@ -512,7 +512,7 @@ mod tests {
             "reader.lstm.weight_hh_l2_reverse",
             "reader.fc.weight",
         ] {
-            assert_eq!(m.tensor(name).data, tiny().tensor(name).data, "{name}");
+            assert_eq!(m.numbers(name), tiny().numbers(name), "{name}");
         }
     }
 
@@ -598,7 +598,7 @@ mod tests {
         let made = Model::from_checkpoints("ductus", &writer, &reader).unwrap();
         assert_eq!(made.alphabet(), m.alphabet());
         for name in ["writer.lstm2.weight_ih", "reader.lstm.weight_ih_l1"] {
-            assert_eq!(made.tensor(name).data, m.tensor(name).data, "{name}");
+            assert_eq!(made.numbers(name), m.numbers(name), "{name}");
         }
     }
 }

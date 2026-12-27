@@ -1,27 +1,26 @@
 //! Writing a whole line: every part is written several times, the best try
 //! is taken, gets its marks, and all parts are put next to each other.
 
-use std::panic::resume_unwind;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use kurbo::{Affine, Point, Rect, Vec2};
 
-use crate::capitals::write_capital;
+use crate::capitals::write_capitals;
 use crate::control::Control;
 use crate::letters::{Extra, Part, clean, how, marked, parts};
 use crate::marks::{Letter, add_mark, around, find_letter, remove_dots};
 use crate::model::Model;
 use crate::net::Rng;
-use crate::phrase::{self, Strokes, foot};
+use crate::phrase::{self, Piece, Strokes, foot};
 use crate::reader::PASS;
+use crate::rounds::{TRIES, Work, in_rounds};
 use crate::signs::{replace, sign};
 
 /// The longest line that is written.
 pub const MAX_LINE_CHARS: usize = 200;
 
-/// How often a part is written at most, and how many tries run at once. A
-/// round is always whole, so the number of threads changes nothing.
-const TRIES: usize = 16;
+/// How many tries a round has. A round is always whole, so the number of
+/// threads changes nothing.
 const ROUND: usize = 4;
 /// The same for one letter of a word in capitals: most tries pass.
 const LETTER_ROUND: usize = 2;
@@ -136,7 +135,7 @@ impl Options {
 
 impl Model {
     /// Writes one line of text by hand. `control` tells another thread how
-    /// far it is, and stops it. It takes a few seconds, so call it away from
+    /// far it is, and stops it. It can take seconds, so call it away from
     /// a window or an async task. One model can write several lines at once.
     ///
     /// ```no_run
@@ -199,27 +198,7 @@ pub(crate) fn write_with(
     let parts = parts(&line);
     let mut out = WrittenLine::default();
     let mut counts = Counts::default();
-    let nets = parts.iter().filter(|p| p.is_written());
-    control.start(nets.count() * TRIES);
-    let letters = parts.iter().any(|p| matches!(p, Part::Capital { .. }));
-    let smallest = if letters { LETTER_ROUND } else { ROUND };
-    // Several parts at once, each with a whole round of tries.
-    let one = |i: usize| {
-        let seed = Rng::derive(seed, i as u64);
-        match &parts[i] {
-            Part::Net { text, extra } => {
-                write_part(m, text, extra, bias, seed, control, threads).map(Some)
-            }
-            Part::Capital { letter, extra } => {
-                write_letter(m, *letter, extra, bias, seed, control, threads).map(Some)
-            }
-            Part::Sign(_) | Part::Space => Some(None),
-        }
-    };
-    let written: Option<Vec<Option<Written>>> =
-        in_parallel(0..parts.len(), threads.div_ceil(smallest), &one)
-            .into_iter()
-            .collect();
+    let written = write_parts(m, &parts, bias, seed, control, threads);
     let written = written.ok_or(WriteError::Cancelled)?;
     for one in written.iter().flatten() {
         out.hard_to_read |= one.hard_to_read;
@@ -335,89 +314,98 @@ impl Try {
     }
 }
 
-/// Writes a part until a try passes, or takes the best of all. `None` when
+/// Tries every part the network writes, on up to `threads` threads, and takes
+/// the best try of each. The other parts are `None`. All is `None` when
 /// `control` was cancelled meanwhile.
-fn write_part(
+fn write_parts(
     m: &Model,
-    text: &str,
-    extra: &[(usize, Extra)],
+    parts: &[Part],
     bias: f32,
     seed: u64,
     control: &Control,
     threads: usize,
-) -> Option<Written> {
-    let letters: Vec<char> = text.chars().collect();
-    let one = |seed: u64| try_part(m, &letters, extra, bias, seed, &control.stop);
-    write_best(m, &letters, extra, seed, control, (ROUND, threads), &one)
+) -> Option<Vec<Option<Written>>> {
+    let own: Vec<usize> = (0..parts.len())
+        .filter(|i| parts[*i].is_written())
+        .collect();
+    let work: Vec<Work> = own
+        .iter()
+        .map(|i| Work {
+            seed: Rng::derive(seed, *i as u64),
+            round: match parts[*i] {
+                Part::Capital { .. } => LETTER_ROUND,
+                _ => ROUND,
+            },
+        })
+        .collect();
+    let write = |i: usize, seeds: &[u64]| match &parts[own[i]] {
+        Part::Net { text, extra } => {
+            let letters: Vec<char> = text.chars().collect();
+            try_part(m, &letters, extra, bias, seeds, &control.stop)
+        }
+        Part::Capital { letter, extra } => {
+            try_letter(m, *letter, extra, bias, seeds, &control.stop)
+        }
+        Part::Sign(_) | Part::Space => Some(Vec::new()),
+    };
+    let tries = in_rounds(&work, threads, control, &Try::passes, &write)?;
+    let mut out: Vec<Option<Written>> = parts.iter().map(|_| None).collect();
+    for ((i, work), tries) in own.iter().zip(&work).zip(tries) {
+        out[*i] = match &parts[*i] {
+            Part::Net { text, extra } => {
+                let letters: Vec<char> = text.chars().collect();
+                take_best(m, &letters, extra, work.seed, tries)
+            }
+            Part::Capital { letter, extra } => take_best(m, &[*letter], extra, work.seed, tries),
+            Part::Sign(_) | Part::Space => None,
+        };
+    }
+    Some(out)
 }
 
-/// The same for one letter of a word in capitals.
-fn write_letter(
+/// Tries at one letter of a word in capitals, side by side.
+fn try_letter(
     m: &Model,
     letter: char,
     extra: &[(usize, Extra)],
     bias: f32,
-    seed: u64,
-    control: &Control,
-    threads: usize,
-) -> Option<Written> {
-    let one = |seed: u64| {
-        let (strokes, score) = write_capital(m, letter, cap_height(m), bias, seed, &control.stop)?;
+    seeds: &[u64],
+    cancel: &AtomicBool,
+) -> Option<Vec<Try>> {
+    let all = write_capitals(m, letter, cap_height(m), bias, seeds, cancel)?;
+    let all = all.into_iter().map(|(strokes, score)| {
         let bounds = around(strokes.0.iter().flatten().map(|p| p.0)).unwrap_or_default();
         let at = Letter {
             bounds,
             clear: score < PASS,
         };
-        Some(Try {
+        Try {
             letters: extra.iter().map(|_| at).collect(),
             strokes,
             score,
             stray_dot: false,
-        })
-    };
-    write_best(
-        m,
-        &[letter],
-        extra,
-        seed,
-        control,
-        (LETTER_ROUND, threads),
-        &one,
-    )
+        }
+    });
+    Some(all.collect())
 }
 
-/// Makes tries with `try_one` until one passes, or takes the best of all, and
-/// adds the marks. `size` tries run at once.
-fn write_best(
+/// Takes the best of the tries and adds the marks. `None` when there is none.
+fn take_best(
     m: &Model,
     letters: &[char],
     extra: &[(usize, Extra)],
     seed: u64,
-    control: &Control,
-    (size, threads): (usize, usize),
-    try_one: &(impl Fn(u64) -> Option<Try> + Sync),
+    tries: Vec<Try>,
 ) -> Option<Written> {
-    let one = |i: usize| try_one(Rng::derive(seed, i as u64));
-    let mut best: Option<Try> = None;
-    let mut counts = Counts::default();
-    for first in (0..TRIES).step_by(size) {
-        for one in in_parallel(first..first + size, threads, &one) {
-            let one = one?;
-            counts.tries += 1;
-            counts.passed += usize::from(one.passes());
-            // The first of equals stays.
-            if best.as_ref().is_none_or(|b| one.cost() < b.cost()) {
-                best = Some(one);
-            }
-        }
-        control.add(size);
-        // A pass costs less than `PASS` and anything else more.
-        if best.as_ref().is_some_and(Try::passes) {
-            // The other rounds are not needed.
-            control.add(TRIES - first - size);
-            break;
-        }
-    }
+    let counts = Counts {
+        tries: tries.len(),
+        passed: tries.iter().filter(|t| t.passes()).count(),
+    };
+    // A pass costs less than `PASS` and anything else more. The first of
+    // equals is taken.
+    let best = tries
+        .into_iter()
+        .reduce(|best, one| if one.cost() < best.cost() { one } else { best });
     let Try {
         mut strokes,
         letters: found,
@@ -463,49 +451,25 @@ fn write_best(
     })
 }
 
-/// `f` of every number, in order, on up to `threads` threads. Each thread
-/// takes the next number when it is done with one.
-pub(crate) fn in_parallel<T: Send>(
-    numbers: std::ops::Range<usize>,
-    threads: usize,
-    f: &(impl Fn(usize) -> T + Sync),
-) -> Vec<T> {
-    let next = AtomicUsize::new(numbers.start);
-    let work = || {
-        let mut done = Vec::new();
-        loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            if !numbers.contains(&i) {
-                return done;
-            }
-            done.push((i, f(i)));
-        }
-    };
-    let mut all: Vec<(usize, T)> = std::thread::scope(|s| {
-        let running: Vec<_> = (0..threads.clamp(1, numbers.len().max(1)))
-            .map(|_| s.spawn(work))
-            .collect();
-        running
-            .into_iter()
-            .flat_map(|r| r.join().unwrap_or_else(|panic| resume_unwind(panic)))
-            .collect()
-    });
-    all.sort_by_key(|done| done.0);
-    all.into_iter().map(|done| done.1).collect()
-}
-
+/// Tries at a part, side by side.
 fn try_part(
     m: &Model,
     letters: &[char],
     extra: &[(usize, Extra)],
     bias: f32,
-    seed: u64,
+    seeds: &[u64],
     cancel: &AtomicBool,
-) -> Option<Try> {
+) -> Option<Vec<Try>> {
     // `unknown` made sure that each has a number.
     let number = |c: &char| m.alphabet().iter().position(|a| a == c);
     let text: Vec<usize> = letters.iter().filter_map(number).collect();
-    let mut piece = phrase::write(m, &text, bias, seed, cancel)?;
+    let pieces = phrase::write_many(m, &vec![&text[..]; seeds.len()], bias, seeds, cancel)?;
+    let tries = pieces.into_iter().map(|p| judge(m, letters, extra, p));
+    Some(tries.collect())
+}
+
+/// Puts a piece on the line and finds its letters.
+fn judge(m: &Model, letters: &[char], extra: &[(usize, Extra)], mut piece: Piece) -> Try {
     let size = Affine::scale(1.0 / cap_height(m));
     piece.strokes.map(size);
     let beside: Vec<Point> = piece.beside.iter().map(|p| size * *p).collect();
@@ -529,12 +493,12 @@ fn try_part(
             stroke.push((p + Vec2::new(0.03, 0.03), letter));
         }
     }
-    Some(Try {
+    Try {
         stray_dot: has_stray_dot(&piece.strokes, letters),
         letters: found,
         strokes: piece.strokes,
         score: piece.score,
-    })
+    }
 }
 
 /// Whether the letters next to `i` are whole. Ink of theirs that was taken
@@ -677,14 +641,11 @@ mod tests {
 
     /// The parts of a line with the real model.
     fn real(m: &Model, line: &str, seed: u64) -> Vec<(String, Written)> {
-        let control = Control::new();
-        let nets = parts(&clean(line)).into_iter().enumerate();
-        nets.filter_map(|(i, part)| match part {
-            Part::Net { text, extra } => {
-                let seed = Rng::derive(seed, i as u64);
-                let w = write_part(m, &text, &extra, 1.3, seed, &control, 4).unwrap();
-                Some((text, w))
-            }
+        let parts = parts(&clean(line));
+        let written = write_parts(m, &parts, 1.3, seed, &Control::new(), 4).unwrap();
+        let all = parts.into_iter().zip(written);
+        all.filter_map(|(part, w)| match part {
+            Part::Net { text, .. } => Some((text, w?)),
             _ => None,
         })
         .collect()
@@ -739,14 +700,6 @@ mod tests {
     }
 
     #[test]
-    fn every_round_of_a_part_counts() {
-        let control = Control::new();
-        control.start(2 * TRIES);
-        write_part(&tiny(), "abc", &[], 1.0, 1, &control, 4).unwrap();
-        assert_eq!(control.progress(), 0.5);
-    }
-
-    #[test]
     fn an_empty_line_is_fine() {
         for line in ["", "  \u{a0}"] {
             let w = go(line, 1).unwrap();
@@ -794,9 +747,16 @@ mod tests {
         let extra = [(1, Extra::Mark(crate::letters::Mark::Acute))];
         let mut unclear = 0;
         for seed in 0..20 {
-            let set = AtomicBool::new(false);
-            let one = try_part(&tiny(), &['b', 'a', 'c'], &extra, 1.0, seed, &set).unwrap();
-            for at in one.letters.iter().filter(|l| !l.clear) {
+            let one = try_part(
+                &tiny(),
+                &['b', 'a', 'c'],
+                &extra,
+                1.0,
+                &[seed],
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            for at in one[0].letters.iter().filter(|l| !l.clear) {
                 unclear += 1;
                 assert!(at.bounds.y1.abs() < 0.3 * x_height(&tiny()), "{seed}");
             }
@@ -829,10 +789,15 @@ mod tests {
     /// Writes `ii` with tries made by `one` from their number.
     fn best_of(one: impl Fn(usize) -> Try + Sync) -> Written {
         let extra = [(1, Extra::Mark(crate::letters::Mark::Acute))];
-        let control = Control::new();
-        let number = |seed| (0..TRIES).find(|i| Rng::derive(5, *i as u64) == seed);
-        let make = |seed| Some(one(number(seed).unwrap()));
-        write_best(&tiny(), &['i', 'i'], &extra, 5, &control, (ROUND, 2), &make).unwrap()
+        let number = |seed: &u64| (0..TRIES).find(|i| Rng::derive(5, *i as u64) == *seed);
+        let make =
+            |_: usize, seeds: &[u64]| Some(seeds.iter().map(|s| one(number(s).unwrap())).collect());
+        let work = [Work {
+            seed: 5,
+            round: ROUND,
+        }];
+        let mut tries = in_rounds(&work, 2, &Control::new(), &Try::passes, &make).unwrap();
+        take_best(&tiny(), &['i', 'i'], &extra, 5, tries.remove(0)).unwrap()
     }
 
     #[test]
@@ -926,10 +891,12 @@ mod tests {
     #[test]
     fn threads_do_not_change_the_result() {
         let m = tiny();
-        let go = |threads| write_with(&m, "ab ä*c", 0.5, 7, &Control::new(), threads);
-        assert_eq!(go(1).unwrap(), go(4).unwrap());
-        assert_eq!(go(1).unwrap(), go(3).unwrap());
-        assert_eq!(go(1).unwrap(), go(12).unwrap());
+        for line in ["ab ä*c", "abc cab", "AB a"] {
+            let go = |threads| write_with(&m, line, 0.5, 7, &Control::new(), threads);
+            for threads in [2, 3, 8, 16] {
+                assert_eq!(go(1), go(threads), "{line}, {threads} threads");
+            }
+        }
     }
 
     #[test]

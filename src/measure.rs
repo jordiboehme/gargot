@@ -1,12 +1,10 @@
 //! How large a model writes: marks and drawn signs are sized by it.
 
-use std::sync::atomic::Ordering;
-
 use crate::control::Control;
-use crate::line::in_parallel;
 use crate::model::Model;
-use crate::phrase::write;
+use crate::phrase::{Piece, write_many};
 use crate::reader::PASS;
+use crate::rounds::in_parallel;
 
 /// Words with the letters that are measured, as people write them.
 const WORDS: [&str; 40] = [
@@ -23,6 +21,8 @@ const SMALL: &str = "xnumvw";
 /// stay within a few percent from 30 capitals on; with 18 they are 20 % off.
 const ROUNDS: usize = 4;
 const ENOUGH: usize = 30;
+/// How many words are written side by side.
+const TOGETHER: usize = 4;
 
 /// A letter height is the median of at least this many letters.
 const FEWEST: usize = 5;
@@ -62,13 +62,15 @@ impl Model {
             tries: 0,
         };
         for round in 0..ROUNDS {
-            let one = |i: usize| {
-                let found = measure_word(&self, WORDS[i], round as u64, control);
-                control.add(1);
+            let groups = WORDS.len().div_ceil(TOGETHER);
+            let some = |i: usize| {
+                let words = &WORDS[i * TOGETHER..WORDS.len().min((i + 1) * TOGETHER)];
+                let found = measure_words(&self, words, round as u64, control);
+                control.add(words.len());
                 found
             };
-            for word in in_parallel(0..WORDS.len(), threads, &one) {
-                let word = word.ok_or(MeasureError::Cancelled)?;
+            let all: Option<Vec<_>> = in_parallel(0..groups, threads, &some).into_iter().collect();
+            for word in all.ok_or(MeasureError::Cancelled)?.into_iter().flatten() {
                 readable.tries += 1;
                 readable.passed += usize::from(word.passed);
                 found.capitals.extend(word.capitals);
@@ -92,20 +94,26 @@ struct Found {
     passed: bool,
 }
 
-/// Writes a word and measures its letters, if it can be read. A letter
-/// counts only when it was read where it was written. `None` when `control`
+/// Writes words side by side and measures their letters. `None` when `control`
 /// was cancelled.
-fn measure_word(m: &Model, word: &str, seed: u64, control: &Control) -> Option<Found> {
-    if control.stop.load(Ordering::Relaxed) {
-        return None;
-    }
-    let mut found = Found::default();
+fn measure_words(m: &Model, words: &[&str], seed: u64, control: &Control) -> Option<Vec<Found>> {
     let number = |c| m.alphabet().iter().position(|a| *a == c);
-    let text = word.chars().map(number).collect::<Option<Vec<usize>>>();
-    let piece = write(m, &text.unwrap_or_default(), 1.3, seed, &control.stop)?;
     // A text the model cannot write is empty here, and has no letters.
+    let text = |word: &&str| word.chars().map(number).collect::<Option<Vec<usize>>>();
+    let texts: Vec<Vec<usize>> = words.iter().map(|w| text(w).unwrap_or_default()).collect();
+    let each: Vec<&[usize]> = texts.iter().map(Vec::as_slice).collect();
+    let seeds = vec![seed; words.len()];
+    let pieces = write_many(m, &each, 1.3, &seeds, &control.stop)?;
+    let all = words.iter().zip(&pieces);
+    Some(all.map(|(word, piece)| measure(word, piece)).collect())
+}
+
+/// Measures the letters of a word, if it can be read. A letter counts only
+/// when it was read where it was written.
+fn measure(word: &str, piece: &Piece) -> Found {
+    let mut found = Found::default();
     if piece.score >= PASS || piece.read_at.is_empty() {
-        return Some(found);
+        return found;
     }
     found.passed = true;
     for (i, c) in word.chars().enumerate() {
@@ -123,7 +131,7 @@ fn measure_word(m: &Model, word: &str, seed: u64, control: &Control) -> Option<F
             list.push(bottom - top);
         }
     }
-    Some(found)
+    found
 }
 
 /// The heights of a capital and of an x from what was measured.

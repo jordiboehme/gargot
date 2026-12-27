@@ -3,7 +3,8 @@
 //!
 //! `cargo run --release --features tools --example sheet -- measure MODEL`
 //! or `... -- import MODEL WRITER.pth OUT.fchw` for a model of your own from
-//! Ductus, or `... -- sheet MODEL OUT.svg SEED [LANGUAGE...]`
+//! Ductus, or `... -- sheet MODEL OUT.svg SEED [LANGUAGE...]`, or
+//! `... -- speed MODEL THREADS` for the time a line takes
 
 use gargot::{Control, Model, tools};
 
@@ -34,8 +35,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", sheet.summary);
             Ok(())
         }
+        ["speed", model, threads] => {
+            let m = Model::from_bytes(&std::fs::read(model)?)?;
+            let sentences = include_str!("../tests/sentences.txt");
+            println!("{}", tools::speed(&m, sentences, threads.parse()?, 2));
+            Ok(())
+        }
         _ => {
-            Err("usage: sheet measure MODEL | import MODEL WRITER.pth OUT.fchw | sheet MODEL OUT.svg SEED [LANGUAGE...]".into())
+            Err("usage: sheet measure MODEL | import MODEL WRITER.pth OUT.fchw | sheet MODEL OUT.svg SEED [LANGUAGE...] | speed MODEL THREADS".into())
         }
     }
 }

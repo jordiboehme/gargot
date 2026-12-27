@@ -1,4 +1,4 @@
-//! Writing the sample sheet, for the example
+//! Writing the sample sheet and measuring the time, for the example
 //! `sheet`.
 
 use std::time::Instant;
@@ -101,4 +101,48 @@ pub fn sheet(m: &Model, sentences: &str, seed: u64, languages: &[&str]) -> Sheet
         ),
         summary,
     }
+}
+
+/// How long the first sentence of each language takes on `threads` threads.
+/// Each is written `rounds` times with the same seed and its best time counts,
+/// as other programs can only make it slower.
+pub fn speed(m: &Model, sentences: &str, threads: usize, rounds: usize) -> String {
+    let mut last = "";
+    let mut texts: Vec<&str> = Vec::new();
+    for (language, text) in sentences.lines().filter_map(|l| l.split_once(": ")) {
+        if language != last {
+            texts.push(text);
+            last = language;
+        }
+    }
+    let write = |text: &str, seed: usize| {
+        let start = Instant::now();
+        let line = write_with(m, text, 0.5, seed as u64, &Control::new(), threads);
+        let (_, counts) = line.expect("the sentences can be written");
+        (start.elapsed().as_secs_f64(), counts)
+    };
+    // The first line also pays for what is done once.
+    write("Hello", 0);
+    let mut all = Counts::default();
+    let mut seconds = vec![f64::INFINITY; texts.len()];
+    for round in 0..rounds.max(1) {
+        for (i, text) in texts.iter().enumerate() {
+            let (time, counts) = write(text, i);
+            seconds[i] = seconds[i].min(time);
+            if round == 0 {
+                all.tries += counts.tries;
+                all.passed += counts.passed;
+            }
+        }
+    }
+    let total: f64 = seconds.iter().sum();
+    seconds.sort_by(f64::total_cmp);
+    format!(
+        "threads {threads}: median {:.2} s, slowest {:.2} s, passed {} of {} tries, {:.0} ms per try",
+        seconds.get(seconds.len() / 2).copied().unwrap_or(0.0),
+        seconds.last().copied().unwrap_or(0.0),
+        all.passed,
+        all.tries,
+        1e3 * total / all.tries.max(1) as f64
+    )
 }

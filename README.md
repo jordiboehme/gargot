@@ -47,7 +47,7 @@ Early, but it writes. The crate is young, so the API can still change between 0.
 - **Umlauts, accents and signs.** The network only learned English. Gargot adds the marks for German, Spanish, Catalan (yes, "col·lecció" works), French, Polish, Czech and more. It also draws the signs the network can't write.
 - **It reads its own writing.** A second network reads every try, and the best one wins. If a line is still hard to read, Gargot tells you.
 - **From wild to neat.** You choose how careful the hand is.
-- **Everything local.** No account, no cloud. Plain Rust on the CPU, no Python and no GPU. A line takes about 3 seconds on my Mac.
+- **Everything local.** No account, no cloud. Plain Rust on the CPU, no Python and no GPU. A line takes about half a second on my Mac (an M5).
 
 <p align="center">
   <picture>
@@ -81,7 +81,7 @@ for stroke in &line.strokes {
 Good to know:
 
 - **Another seed, another try.** Keep the strokes, not the seed: another computer may round differently.
-- **It takes seconds, not milliseconds.** Call it on a thread of its own. `Control` tells how far it is, and stops it.
+- **It takes time.** A long line on one core can need several seconds. Call it on a thread of its own. `Control` tells how far it is, and stops it.
 - **On a small server** use `Options::threads(1)`, so the rest keeps running.
 
 Just want to see it write? This makes an SVG:

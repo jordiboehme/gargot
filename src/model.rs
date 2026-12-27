@@ -11,6 +11,8 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::kernel::Panels;
+
 const MAGIC: &[u8; 4] = b"FCHW";
 const FORMAT_VERSION: u32 = 1;
 const SUM_BYTES: usize = 32;
@@ -101,7 +103,9 @@ pub(crate) struct Tensor {
 pub struct Model {
     header: Header,
     alphabet: Vec<char>,
-    tensors: HashMap<String, Tensor>,
+    /// The weights, laid out as the networks use them.
+    weights: HashMap<String, Panels>,
+    biases: HashMap<String, Vec<f32>>,
 }
 
 /// Only its name: the networks have millions of numbers.
@@ -164,18 +168,23 @@ impl Model {
         mut find: impl FnMut(&str, usize, usize) -> Result<Vec<f32>, ModelError>,
     ) -> Result<Model, ModelError> {
         let alphabet: Vec<char> = header.alphabet.chars().collect();
-        let mut tensors = HashMap::new();
+        let (mut weights, mut biases) = (HashMap::new(), HashMap::new());
         for (name, rows, cols) in header.needed()? {
             let data = find(&name, rows, cols)?;
             if data.iter().any(|v| !v.is_finite()) {
                 return Err(ModelError::Incomplete(format!("{name} has no number")));
             }
-            tensors.insert(name, Tensor { rows, cols, data });
+            if name.contains("bias") {
+                biases.insert(name, data);
+            } else {
+                weights.insert(name, Panels::new(&Tensor { rows, cols, data }));
+            }
         }
         Ok(Model {
             header,
             alphabet,
-            tensors,
+            weights,
+            biases,
         })
     }
 
@@ -196,7 +205,7 @@ impl Model {
         let mut tensors = Vec::new();
         for (name, rows, cols) in self.header.tensors(self.alphabet.len()) {
             let offset = body.len();
-            body.extend(self.tensor(&name).data.iter().flat_map(|v| v.to_le_bytes()));
+            body.extend(self.numbers(&name).iter().flat_map(|v| v.to_le_bytes()));
             tensors.push(Entry {
                 name,
                 shape: vec![rows, cols],
@@ -233,9 +242,22 @@ impl Model {
         &self.header
     }
 
-    /// One of the tensors [`Header::needed`] names.
-    pub(crate) fn tensor(&self, name: &str) -> &Tensor {
-        &self.tensors[name]
+    /// One of the weights [`Header::needed`] names.
+    pub(crate) fn weight(&self, name: &str) -> &Panels {
+        &self.weights[name]
+    }
+
+    /// One of the biases it names.
+    pub(crate) fn bias(&self, name: &str) -> &[f32] {
+        &self.biases[name]
+    }
+
+    /// The numbers of any tensor it names, row by row.
+    pub(crate) fn numbers(&self, name: &str) -> Vec<f32> {
+        match self.weights.get(name) {
+            Some(weight) => weight.numbers(),
+            None => self.bias(name).to_vec(),
+        }
     }
 }
 
@@ -410,9 +432,8 @@ mod tests {
         let m = Model::from_bytes(TINY).unwrap();
         assert_eq!(m.name(), "tiny");
         assert_eq!(m.alphabet(), [' ', 'a', 'b', 'c', '.']);
-        let t = m.tensor("writer.lstm1.weight_ih");
-        assert_eq!((t.rows, t.cols, t.data.len()), (32, 8, 256));
-        assert_eq!(m.tensor("reader.fc.bias").cols, 1);
+        assert_eq!(m.numbers("writer.lstm1.weight_ih").len(), 32 * 8);
+        assert_eq!(m.bias("reader.fc.bias").len(), 6);
         assert_eq!(m.header().x_height, 4.0);
     }
 
@@ -542,8 +563,8 @@ mod tests {
         assert_eq!(again.alphabet(), m.alphabet());
         assert_eq!(again.header().std, m.header().std);
         assert_eq!(again.header().cap_height, 6.0);
-        for (name, t) in &m.tensors {
-            assert_eq!(again.tensor(name).data, t.data, "{name}");
+        for (name, _, _) in m.header().needed().unwrap() {
+            assert_eq!(again.numbers(&name), m.numbers(&name), "{name}");
         }
     }
 

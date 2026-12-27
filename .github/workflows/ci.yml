@@ -61,6 +61,8 @@ jobs:
         run: rustup toolchain install
 
       - name: cargo test
+        env:
+          GARGOT_FAST: 1
         run: cargo test --locked
 
   # The oldest Rust that Cargo.toml promises.
