@@ -7,7 +7,8 @@ use crate::model::Model;
 use crate::net::{Cell, Linear};
 use crate::writer::Ink;
 
-/// A try with a score below this can be read well.
+/// The usual limit: a try with a score below it can be read well, unless the
+/// model has a limit of its own ([`Model::pass`]).
 pub(crate) const PASS: f32 = 0.15;
 
 /// How a try reads.

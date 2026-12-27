@@ -7,6 +7,7 @@ use zip::ZipArchive;
 
 use crate::model::{Dtype, Header, MAX_READER_LAYERS, Model, ModelError, fits};
 use crate::pickle::{Id, Node, Pickle};
+use crate::reader::PASS;
 
 /// Hundreds of times what a list of tensors needs. The values take many
 /// times the memory of their bytes.
@@ -146,6 +147,7 @@ impl<'a> Checkpoint<'a> {
             attention: self.shape("window_layer.weight")?[0] / 3,
             reader_hidden: 0,
             reader_layers: 0,
+            pass: PASS,
             tensors: Vec::new(),
         })
     }
@@ -448,6 +450,14 @@ mod tests {
             all.push((name.into(), rows, cols, storage));
         }
         made_up(&all)
+    }
+
+    #[test]
+    fn another_writer_has_the_usual_limit_again() {
+        let own = tiny().with_pass(0.4);
+        assert_eq!(own.with_writer("mine", WRITER).unwrap().pass(), 0.15);
+        let new = Model::from_checkpoints("mine", WRITER, READER).unwrap();
+        assert_eq!(new.pass(), 0.15);
     }
 
     #[test]

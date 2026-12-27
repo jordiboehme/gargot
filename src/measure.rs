@@ -3,7 +3,6 @@
 use crate::control::Control;
 use crate::model::Model;
 use crate::phrase::{Piece, write_many};
-use crate::reader::PASS;
 use crate::rounds::in_parallel;
 
 /// Words with the letters that are measured, as people write them.
@@ -105,14 +104,17 @@ fn measure_words(m: &Model, words: &[&str], seed: u64, control: &Control) -> Opt
     let seeds = vec![seed; words.len()];
     let pieces = write_many(m, &each, 1.3, &seeds, &control.stop)?;
     let all = words.iter().zip(&pieces);
-    Some(all.map(|(word, piece)| measure(word, piece)).collect())
+    Some(
+        all.map(|(word, piece)| measure(word, piece, m.pass()))
+            .collect(),
+    )
 }
 
 /// Measures the letters of a word, if it can be read. A letter counts only
 /// when it was read where it was written.
-fn measure(word: &str, piece: &Piece) -> Found {
+fn measure(word: &str, piece: &Piece, limit: f32) -> Found {
     let mut found = Found::default();
-    if piece.score >= PASS || piece.read_at.is_empty() {
+    if piece.score >= limit || piece.read_at.is_empty() {
         return found;
     }
     found.passed = true;
@@ -153,6 +155,18 @@ fn heights(capitals: Vec<f64>, small: Vec<f64>) -> Option<(f64, f64)> {
 mod tests {
     use super::*;
     use crate::testing::{real_model, tiny};
+
+    #[test]
+    fn the_limit_decides_what_is_measured() {
+        let piece = Piece {
+            strokes: Default::default(),
+            read_at: vec![Default::default()],
+            beside: Vec::new(),
+            score: 0.3,
+        };
+        assert!(measure("a", &piece, 0.4).passed);
+        assert!(!measure("a", &piece, 0.15).passed);
+    }
 
     #[test]
     fn the_heights_are_the_middle_values() {
