@@ -41,6 +41,7 @@ pub(crate) fn read_many(m: &Model, tries: &[(&Ink, &[usize])]) -> Vec<Reading> {
 }
 
 /// Reads one try.
+#[cfg(test)]
 pub(crate) fn read(m: &Model, ink: &Ink, text: &[usize]) -> Reading {
     read_many(m, &[(ink, text)]).swap_remove(0)
 }
@@ -224,8 +225,6 @@ fn places(log_probs: &[Vec<f32>], text: &[usize]) -> Option<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
-
     use super::*;
     use crate::testing::{real_model, tiny, tiny_reference};
     use crate::writer::{InkPoint, write};
@@ -315,7 +314,7 @@ mod tests {
         };
         let right = text("Hello from Rust");
         let ink = (0..64)
-            .filter_map(|seed| write(&m, &right, 1.3, seed, &AtomicBool::new(false)))
+            .map(|seed| write(&m, &right, 1.3, seed))
             .find(|ink| read(&m, ink, &right).score < PASS)
             .expect("one of 64 tries passes");
         let wrong = read(&m, &ink, &text("Jelly farm Dust")).score;

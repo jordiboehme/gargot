@@ -35,6 +35,7 @@ mod net;
 mod phrase;
 mod pickle;
 mod reader;
+mod rounds;
 mod signs;
 #[cfg(test)]
 mod testing;

@@ -12,7 +12,8 @@ use kurbo::{Affine, Point};
 
 use crate::marks::around;
 use crate::model::Model;
-use crate::reader::{read, read_as};
+use crate::reader::{Reading, read_as, read_many};
+use crate::rounds::is_set;
 use crate::writer::{self, Ink, InkPoint};
 
 /// What stands around the text.
@@ -46,28 +47,67 @@ pub(crate) struct Piece {
     pub score: f32,
 }
 
-/// Writes `text` (numbers of the alphabet) once. `None` when `cancel` was
-/// set meanwhile.
-pub(crate) fn write(
+/// Writes each of the `texts` (numbers of the alphabet) once, side by side.
+/// `None` when one of the flags in `cancel` was set meanwhile.
+pub(crate) fn write_many(
     m: &Model,
-    text: &[usize],
+    texts: &[&[usize]],
     bias: f32,
-    seed: u64,
-    cancel: &AtomicBool,
-) -> Option<Piece> {
+    seeds: &[u64],
+    cancel: &[&AtomicBool],
+) -> Option<Vec<Piece>> {
+    let start = frame(m).0.len();
+    let all = write_framed(m, texts, bias, seeds, cancel)?;
+    let pieces = texts.iter().zip(all).map(|(text, all)| {
+        let Framed {
+            phrase,
+            ink,
+            reading,
+        } = all;
+        let range = start..start + text.len();
+        let positions = ink.positions(m);
+        let read_at = reading.at.get(range.clone()).unwrap_or_default();
+        Piece {
+            read_at: read_at.iter().map(|i| positions[*i]).collect(),
+            beside: feet_beside(&positions, &ink, &phrase, &range, m),
+            strokes: cut_out(&positions, &ink, range),
+            score: text_score(reading.score, phrase.len(), text.len()),
+        }
+    });
+    Some(pieces.collect())
+}
+
+/// A text between the words around it, written and read back.
+struct Framed {
+    phrase: Vec<usize>,
+    ink: Ink,
+    reading: Reading,
+}
+
+fn write_framed(
+    m: &Model,
+    texts: &[&[usize]],
+    bias: f32,
+    seeds: &[u64],
+    cancel: &[&AtomicBool],
+) -> Option<Vec<Framed>> {
     let (before, after) = frame(m);
-    let phrase = [&before, text, &after].concat();
-    let range = before.len()..before.len() + text.len();
-    let ink = writer::write(m, &phrase, bias, seed, cancel)?;
-    let reading = read(m, &ink, &phrase);
-    let positions = ink.positions(m);
-    let read_at = reading.at.get(range.clone()).unwrap_or_default();
-    Some(Piece {
-        read_at: read_at.iter().map(|i| positions[*i]).collect(),
-        beside: feet_beside(&positions, &ink, &phrase, &range, m),
-        strokes: cut_out(&positions, &ink, range),
-        score: text_score(reading.score, phrase.len(), text.len()),
-    })
+    let phrases = texts.iter().map(|text| [&before, *text, &after].concat());
+    let phrases: Vec<Vec<usize>> = phrases.collect();
+    let each: Vec<&[usize]> = phrases.iter().map(Vec::as_slice).collect();
+    let inks = writer::write_many(m, &each, bias, seeds, cancel)?;
+    if is_set(cancel) {
+        return None;
+    }
+    let tries: Vec<(&Ink, &[usize])> = inks.iter().zip(each).collect();
+    let readings = read_many(m, &tries);
+    let all = phrases.into_iter().zip(inks).zip(readings);
+    let framed = all.map(|((phrase, ink), reading)| Framed {
+        phrase,
+        ink,
+        reading,
+    });
+    Some(framed.collect())
 }
 
 /// The feet of the letters in `phrase` that are not in `text`. None of them
@@ -108,33 +148,43 @@ fn numbers(m: &Model, text: &str) -> Option<Vec<usize>> {
     text.chars().map(number).collect()
 }
 
-/// Writes `word` once and keeps its first letter only. The score is that of
-/// the word, and 1 more when the letter alone looks like another one. It is
-/// infinite when the letter cannot be told from the rest. `None` when
-/// `cancel` was set.
-pub(crate) fn write_first(
+/// Writes each of the `words` once, side by side, and keeps its first letter
+/// only. The score is that of the word, and 1 more when the letter alone looks
+/// like another one. It is infinite when the letter cannot be told from the
+/// rest. `None` when one of the flags in `cancel` was set.
+pub(crate) fn write_first_many(
     m: &Model,
-    word: &str,
+    words: &[&str],
     bias: f32,
-    seed: u64,
-    cancel: &AtomicBool,
-) -> Option<Piece> {
-    let (before, after) = frame(m);
-    let first = word.chars().take(1).collect::<String>();
-    let text = numbers(m, word).or_else(|| numbers(m, &first));
-    let text = text.unwrap_or_default();
-    let phrase = [&before, &text[..], &after].concat();
-    let ink = writer::write(m, &phrase, bias, seed, cancel)?;
-    let reading = read(m, &ink, &phrase);
-    let score = text_score(reading.score, phrase.len(), text.len());
-    let positions = ink.positions(m);
-    let first = first_letter(m, &ink, &positions, &reading.at, &text, score);
-    Some(first.unwrap_or_else(|| Piece {
-        strokes: cut_out(&positions, &ink, before.len()..before.len() + 1),
-        read_at: Vec::new(),
-        beside: Vec::new(),
-        score: f32::INFINITY,
-    }))
+    seeds: &[u64],
+    cancel: &[&AtomicBool],
+) -> Option<Vec<Piece>> {
+    let start = frame(m).0.len();
+    let text = |word: &&str| {
+        let first = word.chars().take(1).collect::<String>();
+        let text = numbers(m, word).or_else(|| numbers(m, &first));
+        text.unwrap_or_default()
+    };
+    let texts: Vec<Vec<usize>> = words.iter().map(text).collect();
+    let each: Vec<&[usize]> = texts.iter().map(Vec::as_slice).collect();
+    let all = write_framed(m, &each, bias, seeds, cancel)?;
+    let pieces = texts.iter().zip(all).map(|(text, all)| {
+        let Framed {
+            phrase,
+            ink,
+            reading,
+        } = all;
+        let score = text_score(reading.score, phrase.len(), text.len());
+        let positions = ink.positions(m);
+        let first = first_letter(m, &ink, &positions, &reading.at, text, score);
+        first.unwrap_or_else(|| Piece {
+            strokes: cut_out(&positions, &ink, start..start + 1),
+            read_at: Vec::new(),
+            beside: Vec::new(),
+            score: f32::INFINITY,
+        })
+    });
+    Some(pieces.collect())
 }
 
 /// The first letter of the word `text`. The pen lifts after a
@@ -309,6 +359,12 @@ mod tests {
     use crate::reader::PASS;
     use crate::testing::{real_model, tiny};
 
+    fn write(m: &Model, text: &[usize], bias: f32, seed: u64) -> Piece {
+        write_many(m, &[text], bias, &[seed], &[])
+            .unwrap()
+            .remove(0)
+    }
+
     #[test]
     fn a_small_stroke_beside_the_capital_is_another_letter() {
         let line = |a: (f64, f64), b: (f64, f64)| vec![Point::from(a), Point::from(b)];
@@ -459,9 +515,9 @@ mod tests {
 
     #[test]
     fn a_model_without_the_carrier_letters_writes_alone() {
-        let piece = write(&tiny(), &[1, 2], 1.0, 3, &AtomicBool::new(false)).unwrap();
+        let piece = write(&tiny(), &[1, 2], 1.0, 3);
         assert!(piece.strokes.0.iter().flatten().all(|p| p.1 < 2));
-        assert!(write(&tiny(), &[1], 1.0, 3, &AtomicBool::new(true)).is_none());
+        assert!(write_many(&tiny(), &[&[1]], 1.0, &[3], &[&AtomicBool::new(true)]).is_none());
     }
 
     #[test]
@@ -484,7 +540,7 @@ mod tests {
         let check = |(word, thin): (&str, usize)| {
             let number = |c| m.alphabet().iter().position(|a| *a == c).unwrap();
             let text: Vec<usize> = word.chars().map(number).collect();
-            let tries = (0..6).filter_map(|s| write(&m, &text, 1.3, s, &AtomicBool::new(false)));
+            let tries = (0..6).map(|s| write(&m, &text, 1.3, s));
             let passed: Vec<Piece> = tries.filter(|p| p.score < PASS).collect();
             assert!(!passed.is_empty(), "{word}");
             for piece in &passed {
@@ -512,7 +568,7 @@ mod tests {
                 .chars()
                 .map(|c| m.alphabet().iter().position(|a| *a == c).unwrap())
                 .collect();
-            let tries = (0..8).filter_map(|s| write(&m, &text, 1.3, s, &AtomicBool::new(false)));
+            let tries = (0..8).map(|s| write(&m, &text, 1.3, s));
             let passed: Vec<Piece> = tries.filter(|p| p.score < PASS).collect();
             assert!(passed.len() >= 3, "{word}: {} of 8", passed.len());
             for piece in &passed {

@@ -9,7 +9,7 @@ use kurbo::{Affine, Rect, Vec2};
 use crate::marks::around;
 use crate::model::Model;
 use crate::net::Rng;
-use crate::phrase::{Strokes, write_first};
+use crate::phrase::{Strokes, write_first_many};
 
 /// How high a letter comes out, in cap heights. Outside it lost a stroke or
 /// got one too many.
@@ -51,39 +51,47 @@ fn words(letter: char) -> &'static [&'static str] {
     }
 }
 
-/// `letter` written once, one cap height high on y = 0, and its score.
-/// `None` when `cancel` was set meanwhile.
-pub(crate) fn write_capital(
+/// `letter` written once for each of the `seeds`, side by side: one cap
+/// height high on y = 0, and its score. `None` when one of the flags in
+/// `cancel` was set meanwhile.
+pub(crate) fn write_capitals(
     m: &Model,
     letter: char,
     cap_height: f64,
     bias: f32,
-    seed: u64,
-    cancel: &AtomicBool,
-) -> Option<(Strokes, f32)> {
-    let mut rng = Rng::new(Rng::derive(seed, 1));
-    let words = words(letter);
-    let word = words[(rng.uniform() * words.len() as f64) as usize % words.len()];
-    let mut piece = write_first(m, word, bias, seed, cancel)?;
-    let points = piece.strokes.0.iter().flatten().map(|p| p.0);
-    let bounds = around(points).unwrap_or(Rect::ZERO);
-    let height = bounds.height() / cap_height;
-    let small = word.starts_with(|c: char| c.is_ascii_lowercase());
-    let usual = if small { SMALL } else { CAPITAL };
-    if !usual.contains(&height) {
-        piece.score += 1.0;
-    }
-    if height > 0.0 {
-        let size = (1.0 + rng.around(VARY)) / bounds.height();
-        let foot = Vec2::new(bounds.x0, bounds.y1);
-        piece
-            .strokes
-            .map(Affine::scale(size) * Affine::translate(-foot));
-    }
-    if !is_whole(letter, &piece.strokes) {
-        piece.score += 1.0;
-    }
-    Some((piece.strokes, piece.score))
+    seeds: &[u64],
+    cancel: &[&AtomicBool],
+) -> Option<Vec<(Strokes, f32)>> {
+    let choice = words(letter);
+    let mut rngs: Vec<Rng> = seeds.iter().map(|s| Rng::new(Rng::derive(*s, 1))).collect();
+    let words: Vec<&str> = rngs
+        .iter_mut()
+        .map(|rng| choice[(rng.uniform() * choice.len() as f64) as usize % choice.len()])
+        .collect();
+    let pieces = write_first_many(m, &words, bias, seeds, cancel)?;
+    let all = pieces.into_iter().zip(words).zip(&mut rngs);
+    let all = all.map(|((mut piece, word), rng)| {
+        let points = piece.strokes.0.iter().flatten().map(|p| p.0);
+        let bounds = around(points).unwrap_or(Rect::ZERO);
+        let height = bounds.height() / cap_height;
+        let small = word.starts_with(|c: char| c.is_ascii_lowercase());
+        let usual = if small { SMALL } else { CAPITAL };
+        if !usual.contains(&height) {
+            piece.score += 1.0;
+        }
+        if height > 0.0 {
+            let size = (1.0 + rng.around(VARY)) / bounds.height();
+            let foot = Vec2::new(bounds.x0, bounds.y1);
+            piece
+                .strokes
+                .map(Affine::scale(size) * Affine::translate(-foot));
+        }
+        if !is_whole(letter, &piece.strokes) {
+            piece.score += 1.0;
+        }
+        (piece.strokes, piece.score)
+    });
+    Some(all.collect())
 }
 
 /// Whether `letter`, one high on y = 0, has all it needs to be told from
@@ -136,11 +144,8 @@ mod tests {
         let tries = 16;
         let mut weak = Vec::new();
         for letter in 'A'..='Z' {
-            let one = |seed: usize| {
-                let stop = AtomicBool::new(false);
-                write_capital(&m, letter, cap, 1.3, seed as u64, &stop).unwrap()
-            };
-            let all = crate::line::in_parallel(0..tries, 8, &one);
+            let seeds: Vec<u64> = (0..tries).collect();
+            let all = write_capitals(&m, letter, cap, 1.3, &seeds, &[]).unwrap();
             let good = all.iter().filter(|t| t.1 < crate::reader::PASS).count();
             println!("{letter} {good} of {tries}");
             if good == 0 {
@@ -156,9 +161,9 @@ mod tests {
         let (m, _) = real_model();
         // These tries kept the end of the e of "the" that is before them.
         for (letter, seed) in [('M', 288), ('T', 462)] {
-            let stop = AtomicBool::new(false);
             let cap = m.header().cap_height;
-            let (strokes, _) = write_capital(&m, letter, cap, 1.3, seed, &stop).unwrap();
+            let all = write_capitals(&m, letter, cap, 1.3, &[seed], &[]).unwrap();
+            let strokes = &all[0].0;
             let width = around(strokes.0.iter().flatten().map(|p| p.0))
                 .unwrap()
                 .width();
