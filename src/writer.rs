@@ -108,36 +108,12 @@ impl<'a> Writer<'a> {
             .zip(p.chunks_exact(3 * self.attention))
             .zip(s.kappa.chunks_exact_mut(self.attention))
             .zip(s.window.chunks_exact_mut(self.letters))
-            .map(|(((text, p), kappa), window)| self.look(text, p, kappa, window))
+            .map(|(((text, p), kappa), window)| look(text, p, kappa, window))
             .collect();
         let input = side_by_side(rows, &[x.as_flattened(), &s.window, &s.first.h]);
         self.second.step(rows, &input, &mut s.second);
         let both = side_by_side(rows, &[&s.first.h, &s.second.h]);
         (self.output.run(rows, &both), looked_at)
-    }
-
-    /// Moves the soft window over `text` by its parameters `p`.
-    fn look(&self, text: &[usize], p: &[f32], kappa: &mut [f32], window: &mut [f32]) -> Vec<f32> {
-        let (height, rest) = p.split_at(self.attention);
-        let (sharpness, advance) = rest.split_at(self.attention);
-        for (kappa, k) in kappa.iter_mut().zip(advance) {
-            *kappa += k.exp();
-        }
-        let phi: Vec<f32> = (1..=text.len() + 1)
-            .map(|u| {
-                (0..self.attention)
-                    .map(|i| {
-                        let away = kappa[i] - u as f32;
-                        height[i].exp() * (-sharpness[i].exp() * away * away).exp()
-                    })
-                    .sum()
-            })
-            .collect();
-        window.fill(0.0);
-        for (letter, weight) in text.iter().zip(&phi) {
-            window[*letter] += weight;
-        }
-        phi
     }
 
     /// Forgets a text that is done. The last one takes its place.
@@ -176,8 +152,34 @@ impl<'a> Writer<'a> {
     }
 }
 
+/// Moves the soft window over `text` by its parameters `p`, and gives how
+/// much each letter is looked at, with one more place for "past the text".
+pub(crate) fn look(text: &[usize], p: &[f32], kappa: &mut [f32], window: &mut [f32]) -> Vec<f32> {
+    let attention = kappa.len();
+    let (height, rest) = p.split_at(attention);
+    let (sharpness, advance) = rest.split_at(attention);
+    for (kappa, k) in kappa.iter_mut().zip(advance) {
+        *kappa += k.exp();
+    }
+    let phi: Vec<f32> = (1..=text.len() + 1)
+        .map(|u| {
+            (0..attention)
+                .map(|i| {
+                    let away = kappa[i] - u as f32;
+                    height[i].exp() * (-sharpness[i].exp() * away * away).exp()
+                })
+                .sum()
+        })
+        .collect();
+    window.fill(0.0);
+    for (letter, weight) in text.iter().zip(&phi) {
+        window[*letter] += weight;
+    }
+    phi
+}
+
 /// Joins the first rows of all `parts`, then the second ones and so on.
-fn side_by_side(rows: usize, parts: &[&[f32]]) -> Vec<f32> {
+pub(crate) fn side_by_side(rows: usize, parts: &[&[f32]]) -> Vec<f32> {
     let mut out = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
     for row in 0..rows {
         for part in parts {

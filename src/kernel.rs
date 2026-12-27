@@ -2,6 +2,10 @@
 //! larger than the fast memory of a processor, so most of the time goes into
 //! reading them. Rows that go through together share that.
 //!
+//! Learning needs the same product also with the matrix turned, and the sum
+//! of many outer products. On macOS Accelerate does these much faster.
+//! Writing never uses it: there a row must not depend on the rows beside it.
+//!
 //! This is the only file with `unsafe` code.
 
 use std::sync::OnceLock;
@@ -77,6 +81,12 @@ impl Panels {
         }
     }
 
+    /// The matrix with its columns as rows: adds `x * w` instead of `w * x`.
+    #[cfg(all(feature = "train", any(test, not(target_os = "macos"))))]
+    pub(crate) fn turned(w: &Tensor) -> Panels {
+        Panels::new(&turned(w))
+    }
+
     /// The numbers of the matrix, row by row.
     pub(crate) fn numbers(&self) -> Vec<f32> {
         let number = |o: usize, i: usize| self.data[o / WIDE * self.cols + i][o % WIDE];
@@ -150,6 +160,193 @@ impl Panels {
             for (y, sum) in y[panel * WIDE..].iter_mut().zip(sums.as_flattened()) {
                 *y += sum;
             }
+        }
+    }
+}
+
+/// A matrix as learning uses it, for many rows at once.
+#[cfg(feature = "train")]
+pub(crate) struct Factor {
+    /// The matrix turned, so that the inputs are its rows.
+    #[cfg(target_os = "macos")]
+    turned: Tensor,
+    #[cfg(not(target_os = "macos"))]
+    panels: Panels,
+}
+
+#[cfg(feature = "train")]
+impl Factor {
+    /// For `y += w * x`.
+    pub(crate) fn new(w: &Tensor) -> Factor {
+        Factor {
+            #[cfg(target_os = "macos")]
+            turned: turned(w),
+            #[cfg(not(target_os = "macos"))]
+            panels: Panels::new(w),
+        }
+    }
+
+    /// For `y += x * w`.
+    pub(crate) fn turned(w: &Tensor) -> Factor {
+        Factor {
+            #[cfg(target_os = "macos")]
+            turned: w.clone(),
+            #[cfg(not(target_os = "macos"))]
+            panels: Panels::turned(w),
+        }
+    }
+
+    /// Adds the product with each of the `rows` vectors in `x` to the same
+    /// row of `y`.
+    pub(crate) fn add_product(&self, rows: usize, x: &[f32], y: &mut [f32]) {
+        #[cfg(target_os = "macos")]
+        accelerate::add_product(&self.turned, rows, x, y);
+        #[cfg(not(target_os = "macos"))]
+        self.panels.add_product(rows, x, y);
+    }
+}
+
+/// Adds for each of the `rows` in `d` and `x` every number of `d` times every
+/// number of `x` to `g`, which has a row for each number of `d`.
+#[cfg(feature = "train")]
+pub(crate) fn add_outer(d: &[f32], x: &[f32], rows: usize, g: &mut Tensor) {
+    #[cfg(target_os = "macos")]
+    accelerate::add_outer(d, x, rows, g);
+    #[cfg(not(target_os = "macos"))]
+    add_outer_by_panels(d, x, rows, g);
+}
+
+/// The outer products as one matrix product: `x` turned is the matrix, and
+/// each column of `d` is a vector.
+#[cfg(all(feature = "train", any(test, not(target_os = "macos"))))]
+fn add_outer_by_panels(d: &[f32], x: &[f32], rows: usize, g: &mut Tensor) {
+    /// So many rows of a panel stay in the fastest memory.
+    const TOGETHER: usize = 256;
+    assert!(
+        d.len() == rows * g.rows && x.len() == rows * g.cols,
+        "the sizes do not fit"
+    );
+    let parts = d.chunks(TOGETHER * g.rows).zip(x.chunks(TOGETHER * g.cols));
+    for (d, x) in parts {
+        let part = |cols: usize, data: &[f32]| Tensor {
+            rows: data.len() / cols,
+            cols,
+            data: data.to_vec(),
+        };
+        let columns = turned(&part(g.rows, d));
+        Panels::turned(&part(g.cols, x)).add_product(g.rows, &columns.data, &mut g.data);
+    }
+}
+
+/// `w` with its columns as rows.
+#[cfg(feature = "train")]
+fn turned(w: &Tensor) -> Tensor {
+    let column = |i: usize| w.data.iter().skip(i).step_by(w.cols);
+    Tensor {
+        rows: w.cols,
+        cols: w.rows,
+        data: (0..w.cols).flat_map(column).copied().collect(),
+    }
+}
+
+/// The matrix product of Apple's Accelerate.
+#[cfg(all(target_os = "macos", feature = "train"))]
+mod accelerate {
+    use super::Tensor;
+
+    /// The values of `CBLAS_ORDER` and `CBLAS_TRANSPOSE` in `cblas.h`.
+    const ROW_MAJOR: i32 = 101;
+    const AS_IT_IS: i32 = 111;
+    const TURNED: i32 = 112;
+
+    #[link(name = "Accelerate", kind = "framework")]
+    unsafe extern "C" {
+        /// `c = alpha * a * b + beta * c`, where the product has `m` rows and
+        /// `n` columns, and `k` numbers go into each sum. `lda`, `ldb` and
+        /// `ldc` say how far the rows of a matrix are apart.
+        fn cblas_sgemm(
+            order: i32,
+            turn_a: i32,
+            turn_b: i32,
+            m: i32,
+            n: i32,
+            k: i32,
+            alpha: f32,
+            a: *const f32,
+            lda: i32,
+            b: *const f32,
+            ldb: i32,
+            beta: f32,
+            c: *mut f32,
+            ldc: i32,
+        );
+    }
+
+    fn int(n: usize) -> i32 {
+        i32::try_from(n).expect("no matrix is that large")
+    }
+
+    /// `y += x * w` for each of the `rows` in `x`.
+    pub(super) fn add_product(w: &Tensor, rows: usize, x: &[f32], y: &mut [f32]) {
+        assert!(
+            x.len() == rows * w.rows && y.len() == rows * w.cols && w.data.len() == w.rows * w.cols,
+            "the sizes do not fit"
+        );
+        if rows == 0 {
+            return;
+        }
+        let (m, n, k) = (int(rows), int(w.cols), int(w.rows));
+        // SAFETY: `x` has m rows of k numbers, `w` k rows of n and `y` m rows
+        // of n, as checked above. `y` is borrowed alone, so nothing overlaps.
+        unsafe {
+            cblas_sgemm(
+                ROW_MAJOR,
+                AS_IT_IS,
+                AS_IT_IS,
+                m,
+                n,
+                k,
+                1.0,
+                x.as_ptr(),
+                k,
+                w.data.as_ptr(),
+                n,
+                1.0,
+                y.as_mut_ptr(),
+                n,
+            );
+        }
+    }
+
+    /// `g += d * x` with `d` turned, both with `rows` rows.
+    pub(super) fn add_outer(d: &[f32], x: &[f32], rows: usize, g: &mut Tensor) {
+        assert!(
+            d.len() == rows * g.rows && x.len() == rows * g.cols && g.data.len() == g.rows * g.cols,
+            "the sizes do not fit"
+        );
+        if rows == 0 {
+            return;
+        }
+        let (m, n, k) = (int(g.rows), int(g.cols), int(rows));
+        // SAFETY: `d` has k rows of m numbers, `x` k rows of n and `g` m rows
+        // of n, as checked above. `g` is borrowed alone, so nothing overlaps.
+        unsafe {
+            cblas_sgemm(
+                ROW_MAJOR,
+                TURNED,
+                AS_IT_IS,
+                m,
+                n,
+                k,
+                1.0,
+                d.as_ptr(),
+                m,
+                x.as_ptr(),
+                n,
+                1.0,
+                g.data.as_mut_ptr(),
+                n,
+            );
         }
     }
 }
@@ -348,6 +545,93 @@ mod tests {
             let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&together), bits(&alone), "{way:?}");
         }
+    }
+
+    #[cfg(feature = "train")]
+    fn assert_near(a: &[f32], b: &[f32], what: &str) {
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.iter().zip(b) {
+            assert!((a - b).abs() < 2e-4, "{what}: {a} {b}");
+        }
+    }
+
+    /// The own way and the one learning takes here, which is Accelerate on
+    /// macOS, against plain sums.
+    #[test]
+    #[cfg(feature = "train")]
+    fn learning_gets_the_product_both_ways_round() {
+        for (outputs, cols, rows) in [(1, 1, 1), (17, 33, 1), (40, 3, 5), (130, 70, 9)] {
+            let what = format!("{outputs} {cols} {rows}");
+            let (w, x, start) = case(outputs, cols, rows);
+            let mut ahead = start.clone();
+            let mut back = x.clone();
+            for r in 0..rows {
+                for o in 0..outputs {
+                    for i in 0..cols {
+                        let weight = w.data[o * cols + i];
+                        ahead[r * outputs + o] += weight * x[r * cols + i];
+                        back[r * cols + i] += weight * start[r * outputs + o];
+                    }
+                }
+            }
+            let mut y = start.clone();
+            Factor::new(&w).add_product(rows, &x, &mut y);
+            assert_near(&y, &ahead, &what);
+            let mut y = x.clone();
+            Factor::turned(&w).add_product(rows, &start, &mut y);
+            assert_near(&y, &back, &what);
+            let mut y = x.clone();
+            Panels::turned(&w).add_product(rows, &start, &mut y);
+            assert_near(&y, &back, &what);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "train")]
+    fn outer_products_add_up_both_ways() {
+        // 600 rows do not go through at once.
+        for (outputs, cols, rows) in [(1, 1, 1), (17, 33, 2), (40, 3, 600)] {
+            let (g, x, d) = case(outputs, cols, rows);
+            let mut expected = g.data.clone();
+            for (d, x) in d.chunks(outputs).zip(x.chunks(cols)) {
+                for (o, d) in d.iter().enumerate() {
+                    for (i, x) in x.iter().enumerate() {
+                        expected[o * cols + i] += d * x;
+                    }
+                }
+            }
+            for way in [add_outer, add_outer_by_panels] {
+                let mut g = g.clone();
+                way(&d, &x, rows, &mut g);
+                assert_near(&g.data, &expected, &format!("{outputs} {cols} {rows}"));
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "train")]
+    fn learning_refuses_wrong_sizes_and_takes_no_rows() {
+        let (w, x, y) = case(17, 3, 2);
+        let refuses =
+            |f: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
+        assert!(refuses(&|| Factor::new(&w).add_product(
+            2,
+            &x[1..],
+            &mut y.clone()
+        )));
+        assert!(refuses(&|| Factor::new(&w).add_product(
+            2,
+            &x,
+            &mut y.clone()[1..]
+        )));
+        for way in [add_outer, add_outer_by_panels] {
+            assert!(refuses(&|| way(&y[1..], &x, 2, &mut w.clone())));
+            assert!(refuses(&|| way(&y, &x[1..], 2, &mut w.clone())));
+            let mut g = w.clone();
+            way(&[], &[], 0, &mut g);
+            assert_eq!(g.data, w.data);
+        }
+        Factor::new(&w).add_product(0, &[], &mut []);
     }
 
     #[test]

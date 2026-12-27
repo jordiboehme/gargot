@@ -6,6 +6,9 @@
       two networks as PyTorch saves them, writer.pth and reader.pth.
   uv run --with torch==2.16.0 --with numpy python tools/reference.py real WRITER.pth OUT.bin
       writes the raw output of the real writer for 300 fixed steps.
+  uv run --with torch==2.16.0 --with numpy python tools/reference.py train DIR
+      reads tiny.fchw and writes tiny_train.json: 3 made-up lines, the loss and
+      every gradient of both networks for them, and 3 steps of Adam.
 
 Written from the equations in Graves 2013, "Generating Sequences With
 Recurrent Neural Networks", not from the Ductus source.
@@ -16,6 +19,7 @@ import importlib.util
 import json
 import math
 import pathlib
+import struct
 import sys
 
 import torch
@@ -123,5 +127,126 @@ def real(writer, out):
     print("values", values.numel(), "largest", values.abs().max().item())
 
 
+def read_fchw(path):
+    """The header and the tensors (in float64) of an f32 model file."""
+    raw = pathlib.Path(path).read_bytes()
+    end = 12 + struct.unpack_from("<I", raw, 8)[0]
+    header = json.loads(raw[12:end])
+    tensors = {}
+    for e in header["tensors"]:
+        numbers = struct.unpack_from(f"<{math.prod(e['shape'])}f", raw, end + e["offset"])
+        tensors[e["name"]] = torch.tensor(numbers, dtype=torch.float64).reshape(e["shape"])
+    return header, tensors
+
+
+def made_up_line(points, generator):
+    """Smooth random pen steps with a lift now and then, and one at the end."""
+    a, f, p = (torch.rand(3, 2, 4, generator=generator, dtype=torch.float64)).unbind(0)
+    t = torch.arange(points, dtype=torch.float64)[:, None, None]
+    xy = (a * torch.sin(t * (0.1 + 0.8 * f) + 2 * math.pi * p)).sum(-1)
+    lift = (torch.rand(points, generator=generator) < 0.1).double()
+    lift[-1] = 1
+    # The tests read f32, so the loss is for f32 too.
+    return torch.cat([xy, lift[:, None]], 1).float().double()
+
+
+def writer_loss(net, text, steps, vocab):
+    """The sums over the points for the pen (equation 26, first part) and the lift."""
+    one = torch.nn.functional.one_hot(torch.tensor(text), vocab).double()
+    u = torch.arange(1, len(text) + 1).double()
+    s1 = s2 = None
+    w, kappa = torch.zeros(1, vocab).double(), 0
+    pen = lift = 0
+    for x, (x1, x2, x3) in zip(torch.cat([torch.zeros(1, 3).double(), steps[:-1]]), steps):
+        s1 = net["lstm1"](torch.cat([x[None], w], 1), s1)
+        a, b, k = net["window_layer"](s1[0])[0].chunk(3)  # 48 to 51
+        kappa = kappa + k.exp()
+        phi = (a.exp()[:, None] * torch.exp(-b.exp()[:, None] * (kappa[:, None] - u) ** 2)).sum(0)  # 46
+        w = (phi @ one)[None]  # 47
+        s2 = net["lstm2"](torch.cat([x[None], w, s1[0]], 1), s2)
+        out = net["output_layer"](torch.cat([s1[0], s2[0]], 1))[0]
+        weight, m1, m2, d1, d2, rho = out[1:].chunk(6)
+        weight, d1, d2, rho = weight.softmax(0), d1.exp(), d2.exp(), rho.tanh()
+        y1, y2 = (x1 - m1) / d1, (x2 - m2) / d2
+        z = y1**2 + y2**2 - 2 * rho * y1 * y2  # 25
+        n = torch.exp(-z / (2 * (1 - rho**2))) / (2 * math.pi * d1 * d2 * torch.sqrt(1 - rho**2))  # 24
+        pen = pen - (weight * n).sum().log()
+        lift = lift + torch.nn.functional.binary_cross_entropy_with_logits(out[0], x3)
+    return pen, lift
+
+
+def reader_loss(net, lines, texts):
+    """The CTC loss for each letter, as a mean over the lines."""
+    logs = []
+    for steps in lines:
+        scaled = torch.cat([steps[:, :2] / steps[:, :2].std(0, unbiased=False), steps[:, 2:]], 1)
+        logs.append(net["fc"](net["lstm"](scaled[None])[0])[0].log_softmax(-1))
+    return torch.nn.functional.ctc_loss(
+        torch.nn.utils.rnn.pad_sequence(logs), torch.tensor([i + 1 for text in texts for i in text]),
+        torch.tensor([len(v) for v in logs]), torch.tensor([len(text) for text in texts]), blank=0, reduction="mean")
+
+
+def short(v):
+    """8 digits: more than f32 holds."""
+    return [float(f"{x:.8g}") for x in v.detach().flatten().tolist()]
+
+
+def adam_steps():
+    """3 steps for two small tensors: the gradient of the second step is within the limit."""
+    generator = torch.Generator().manual_seed(3)
+    rate, limit = 0.01, 2.0
+    make = lambda size: [torch.randn(4, 3, generator=generator) * size, torch.randn(4, 1, generator=generator) * size]
+    start = make(1.0)
+    parameters = [torch.nn.Parameter(v.clone()) for v in start]
+    adam = torch.optim.Adam(parameters, lr=rate)
+    steps = []
+    for size in (3.0, 0.1, 1.0):
+        gradients = make(size)
+        for p, g in zip(parameters, gradients):
+            p.grad = g.clone()
+        torch.nn.utils.clip_grad_norm_(parameters, limit)
+        adam.step()
+        steps.append({"gradient": [short(g) for g in gradients], "after": [short(p) for p in parameters]})
+    return {"rate": rate, "limit": limit, "start": [short(v) for v in start], "steps": steps}
+
+
+def train(folder):
+    folder = pathlib.Path(folder)
+    header, tensors = read_fchw(folder / "tiny.fchw")
+    v, h, rh = len(header["alphabet"]), header["hidden"], header["reader_hidden"]
+    writer = torch.nn.ModuleDict({
+        "lstm1": torch.nn.LSTMCell(3 + v, h),
+        "window_layer": torch.nn.Linear(h, 3 * header["attention"]),
+        "lstm2": torch.nn.LSTMCell(3 + v + h, h),
+        "output_layer": torch.nn.Linear(2 * h, 1 + 6 * header["mixtures"]),
+    })
+    reader = torch.nn.ModuleDict({
+        "lstm": torch.nn.LSTM(3, rh, num_layers=header["reader_layers"], bidirectional=True, batch_first=True),
+        "fc": torch.nn.Linear(2 * rh, v + 1),
+    })
+    for name, net in (("writer.", writer), ("reader.", reader)):
+        net.double().load_state_dict({k[len(name):]: t for k, t in tensors.items() if k.startswith(name)})
+
+    generator = torch.Generator().manual_seed(2)
+    texts = [[1, 2, 0, 3, 4], [3, 3, 1], [2, 1]]  # the second one has twins
+    lines = [made_up_line(n, generator) for n in (50, 30, 12)]
+    lift_weight, points = 0.5, sum(map(len, lines))
+    pens, lifts = zip(*(writer_loss(writer, text, line, v) for text, line in zip(texts, lines)))
+    pen, lift = sum(pens), sum(lifts)
+    ((pen + lift_weight * lift) / points).backward()
+    ctc = reader_loss(reader, lines, texts)
+    ctc.backward()
+
+    def gradients(net, prefix):
+        return {f"{prefix}{k}": short(p.grad) for k, p in net.named_parameters()}
+
+    json.dump({
+        "texts": texts, "lines": [[short(p) for p in line] for line in lines], "lift_weight": lift_weight,
+        "pen": pen.item(), "lift": lift.item(), "ctc": ctc.item(),
+        "gradients": {**gradients(writer, "writer."), **gradients(reader, "reader.")},
+        "adam": adam_steps(),
+    }, open(folder / "tiny_train.json", "w"))
+
+
 if __name__ == "__main__":
-    {"tiny": tiny, "real": real}[sys.argv[1]](*sys.argv[2:])
+    {"tiny": tiny, "real": real, "train": train}[sys.argv[1]](*sys.argv[2:])

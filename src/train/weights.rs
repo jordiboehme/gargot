@@ -1,0 +1,152 @@
+//! The numbers of one network by name: its weights, or a gradient for them.
+
+use std::collections::BTreeMap;
+
+use super::sample::Line;
+use crate::model::{Model, ModelError, Tensor};
+use crate::rounds::in_parallel;
+
+/// All tensors of one network, by the names [`Header::needed`] gives them.
+///
+/// [`Header::needed`]: crate::model::Header::needed
+#[derive(Debug, Clone)]
+pub(crate) struct Weights(pub BTreeMap<String, Tensor>);
+
+impl Weights {
+    /// The weights of the `network` "writer" or "reader" of `m`.
+    pub(crate) fn of(m: &Model, network: &str) -> Weights {
+        let needed = m.header().needed().expect("the header was checked");
+        let own = needed
+            .into_iter()
+            .filter(|(name, _, _)| name.split('.').next() == Some(network));
+        let tensor = |(name, rows, cols): (String, usize, usize)| {
+            let data = m.numbers(&name);
+            (name, Tensor { rows, cols, data })
+        };
+        Weights(own.map(tensor).collect())
+    }
+
+    /// The same tensors, full of zeros.
+    pub(crate) fn zeros_like(&self) -> Weights {
+        let zeros = |(name, t): (&String, &Tensor)| {
+            let data = vec![0.0; t.data.len()];
+            (name.clone(), Tensor { data, ..*t })
+        };
+        Weights(self.0.iter().map(zeros).collect())
+    }
+
+    /// `m` with these weights in place of its own. An error when a number is
+    /// not finite.
+    pub(crate) fn put_into(&self, m: &Model) -> Result<Model, ModelError> {
+        Model::assemble(m.header().clone(), |name, _, _| {
+            let own = self.0.get(name).map(|t| t.data.clone());
+            Ok(own.unwrap_or_else(|| m.numbers(name)))
+        })
+    }
+
+    pub(crate) fn get(&self, name: &str) -> &Tensor {
+        &self.0[name]
+    }
+
+    pub(crate) fn get_mut(&mut self, name: &str) -> &mut Tensor {
+        self.0.get_mut(name).expect("every network has its tensors")
+    }
+
+    /// Adds the numbers of `other`, which has the same tensors.
+    pub(crate) fn add(&mut self, other: &Weights) {
+        for (a, b) in self.0.values_mut().zip(other.0.values()) {
+            for (a, b) in a.data.iter_mut().zip(&b.data) {
+                *a += b;
+            }
+        }
+    }
+}
+
+/// What `one` gives for each line, in order. With a gradient `g`, `one` also
+/// gets one to add its own to. Each thread has a gradient for itself, and
+/// always the same lines, so the same number of threads gives the same sums.
+pub(crate) fn share_lines<T: Send>(
+    lines: &[&Line],
+    threads: usize,
+    g: Option<&mut Weights>,
+    one: &(impl Fn(&Line, Option<&mut Weights>) -> T + Sync),
+) -> Vec<T> {
+    let groups = groups(lines, threads);
+    let zeros = g.as_ref().map(|g| g.zeros_like());
+    let run = |group: usize| {
+        let mut own = zeros.clone();
+        let of = |i: &usize| (*i, one(lines[*i], own.as_mut()));
+        let found: Vec<(usize, T)> = groups[group].iter().map(of).collect();
+        (found, own)
+    };
+    let (found, gradients): (Vec<_>, Vec<_>) = in_parallel(0..groups.len(), groups.len(), &run)
+        .into_iter()
+        .unzip();
+    if let Some(g) = g {
+        for own in gradients.iter().flatten() {
+            g.add(own);
+        }
+    }
+    let mut found: Vec<(usize, T)> = found.into_iter().flatten().collect();
+    found.sort_by_key(|f| f.0);
+    found.into_iter().map(|f| f.1).collect()
+}
+
+/// The numbers of the lines for each thread, with about as many points for
+/// each: the longest line first, always to the thread with the fewest.
+fn groups(lines: &[&Line], threads: usize) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by_key(|i| std::cmp::Reverse(lines[*i].steps.len()));
+    let mut groups = vec![(0, Vec::new()); threads.clamp(1, lines.len().max(1))];
+    for i in order {
+        let least = groups.iter_mut().min_by_key(|(points, _)| *points);
+        let (points, group) = least.expect("there is a thread");
+        *points += lines[i].steps.len();
+        group.push(i);
+    }
+    groups.into_iter().map(|(_, group)| group).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::tiny;
+    use crate::train::testing::wavy_line;
+    use crate::writer::write;
+
+    #[test]
+    fn unchanged_weights_write_the_same() {
+        let m = tiny();
+        for network in ["writer", "reader"] {
+            let again = Weights::of(&m, network).put_into(&m).unwrap();
+            assert_eq!(again.to_bytes(), m.to_bytes(), "{network}");
+            let text = [1, 2, 0, 3];
+            assert_eq!(write(&again, &text, 1.0, 5), write(&m, &text, 1.0, 5));
+        }
+    }
+
+    #[test]
+    fn changed_weights_change_only_their_network() {
+        let m = tiny();
+        let mut w = Weights::of(&m, "writer");
+        w.get_mut("writer.output_layer.bias").data[0] = 9.0;
+        let changed = w.put_into(&m).unwrap();
+        assert_eq!(changed.bias("writer.output_layer.bias")[0], 9.0);
+        let numbers = |m: &Model| m.numbers("reader.fc.weight");
+        assert_eq!(numbers(&changed), numbers(&m));
+        w.get_mut("writer.output_layer.bias").data[0] = f32::NAN;
+        assert!(w.put_into(&m).is_err());
+    }
+
+    #[test]
+    fn lines_are_shared_by_their_points() {
+        let lines = [10, 80, 30, 40, 0].map(|points| wavy_line(5, points, 1));
+        let lines: Vec<&Line> = lines.iter().collect();
+        assert_eq!(groups(&lines, 2), [vec![1, 4], vec![3, 2, 0]]);
+        assert_eq!(groups(&lines, 0).len(), 1);
+        assert_eq!(groups(&lines, 99).len(), 5);
+        assert_eq!(groups(&[], 4), [Vec::<usize>::new()]);
+        let points = |line: &Line, _: Option<&mut Weights>| line.steps.len();
+        assert_eq!(share_lines(&lines, 3, None, &points), [10, 80, 30, 40, 0]);
+    }
+}

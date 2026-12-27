@@ -1,7 +1,18 @@
 //! Learning from a person's own pen strokes.
 
+#[cfg_attr(not(test), expect(dead_code, reason = "the training will use it"))]
+mod adam;
+mod cell;
 mod judge;
+#[cfg_attr(not(test), expect(dead_code, reason = "the training will use it"))]
+mod reader;
 mod sample;
+#[cfg(test)]
+mod testing;
+#[cfg_attr(not(test), expect(dead_code, reason = "the training will use it"))]
+mod weights;
+#[cfg_attr(not(test), expect(dead_code, reason = "the training will use it"))]
+mod writer;
 
 pub use judge::{Judgement, Verdict};
 pub use sample::{Sample, Skip};

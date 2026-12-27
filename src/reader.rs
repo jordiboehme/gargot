@@ -63,22 +63,27 @@ pub(crate) fn read_as(
     Some(texts.iter().map(|t| score(&log_probs[0], t)).collect())
 }
 
-/// What the network gets of a try: its steps without their size.
+/// What the network gets of a try.
 fn input(ink: &Ink) -> Vec<f32> {
-    let points = &ink.points;
-    let deviation = |of: fn(&crate::writer::InkPoint) -> f32| {
-        let n = points.len().max(1) as f32;
-        let mean = points.iter().map(of).sum::<f32>() / n;
-        let variance = points.iter().map(|p| (of(p) - mean).powi(2)).sum::<f32>() / n;
+    let step = |p: &crate::writer::InkPoint| [p.dx, p.dy, f32::from(u8::from(p.lift))];
+    without_size(&ink.points.iter().map(step).collect::<Vec<_>>())
+}
+
+/// The `steps` (dx, dy, lift) without their size, one after the other.
+pub(crate) fn without_size(steps: &[[f32; 3]]) -> Vec<f32> {
+    let deviation = |k: usize| {
+        let n = steps.len().max(1) as f32;
+        let mean = steps.iter().map(|s| s[k]).sum::<f32>() / n;
+        let variance = steps.iter().map(|s| (s[k] - mean).powi(2)).sum::<f32>() / n;
         if variance == 0.0 {
             1.0
         } else {
             variance.sqrt()
         }
     };
-    let (sx, sy) = (deviation(|p| p.dx), deviation(|p| p.dy));
-    let step = |p: &crate::writer::InkPoint| [p.dx / sx, p.dy / sy, f32::from(u8::from(p.lift))];
-    points.iter().flat_map(step).collect()
+    let (sx, sy) = (deviation(0), deviation(1));
+    let step = |s: &[f32; 3]| [s[0] / sx, s[1] / sy, s[2]];
+    steps.iter().flat_map(step).collect()
 }
 
 /// For every point of each ink the log probability of each class: 0 is "no
@@ -142,7 +147,7 @@ pub(crate) fn log_probs(
     Some(found)
 }
 
-fn log_softmax(mut v: Vec<f32>) -> Vec<f32> {
+pub(crate) fn log_softmax(mut v: Vec<f32>) -> Vec<f32> {
     let total = v.iter().copied().fold(f32::NEG_INFINITY, log_add);
     for x in &mut v {
         *x -= total;
@@ -151,7 +156,7 @@ fn log_softmax(mut v: Vec<f32>) -> Vec<f32> {
 }
 
 /// `ln(exp(a) + exp(b))`.
-fn log_add(a: f32, b: f32) -> f32 {
+pub(crate) fn log_add(a: f32, b: f32) -> f32 {
     let top = a.max(b);
     if top == f32::NEG_INFINITY {
         return top;
@@ -160,7 +165,7 @@ fn log_add(a: f32, b: f32) -> f32 {
 }
 
 /// The classes a reading of `text` passes: a blank around every letter.
-fn lattice(text: &[usize]) -> Vec<usize> {
+pub(crate) fn lattice(text: &[usize]) -> Vec<usize> {
     let letters = text.iter().flat_map(|c| [c + 1, 0]);
     std::iter::once(0).chain(letters).collect()
 }
@@ -168,7 +173,7 @@ fn lattice(text: &[usize]) -> Vec<usize> {
 /// From which places before it a place of the lattice can be reached in one
 /// point: itself, the one before, and past a blank between two different
 /// letters.
-fn sources(lattice: &[usize], i: usize) -> impl Iterator<Item = usize> {
+pub(crate) fn sources(lattice: &[usize], i: usize) -> impl Iterator<Item = usize> {
     let skip = i >= 2 && lattice[i] != 0 && lattice[i] != lattice[i - 2];
     [Some(i), i.checked_sub(1), skip.then(|| i - 2)]
         .into_iter()

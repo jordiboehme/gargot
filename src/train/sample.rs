@@ -118,6 +118,25 @@ fn steps(strokes: &[Vec<[f64; 2]>], wanted: usize) -> Vec<[f32; 3]> {
     out
 }
 
+/// A line on the scale of the networks, ready for a learning step.
+#[derive(Debug, Clone)]
+pub(crate) struct Line {
+    /// The numbers of the letters in the model's alphabet.
+    pub text: Vec<usize>,
+    /// The points of [`Scale::normal`].
+    pub steps: Vec<[f32; 3]>,
+}
+
+impl Line {
+    #[cfg_attr(not(test), expect(dead_code, reason = "the training will use it"))]
+    pub(crate) fn new(scale: &Scale, line: &Prepared) -> Line {
+        Line {
+            text: line.text.clone(),
+            steps: scale.normal(line),
+        }
+    }
+}
+
 /// Mean and standard deviation of the pen steps x and y. With them the unit
 /// the strokes were measured in does not matter.
 pub(crate) struct Scale {
@@ -330,6 +349,7 @@ mod tests {
         let normal = scale.normal(&second);
         assert_eq!(normal[0], [0.0, 3.0 / 6.0_f32.sqrt(), 0.0]);
         assert_eq!(normal[1][2], 1.0);
+        assert_eq!(Line::new(&scale, &second).steps, normal);
     }
 
     #[test]
