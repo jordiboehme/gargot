@@ -472,7 +472,7 @@ mod tests {
     use crate::line::Options;
     use crate::measure::WORDS;
     use crate::testing::{real_model, tiny};
-    use crate::train::testing::wavy_line;
+    use crate::train::testing::{late_points, wavy_line};
     use crate::train::writer;
 
     /// Lines the tiny model can learn from. Its reader reads nothing, so a
@@ -713,6 +713,8 @@ mod tests {
         assert_eq!(found.err(), Some(TrainError::Damaged));
     }
 
+    /// How soon it ends is counted and not timed, so a busy computer changes
+    /// nothing. That a single line can be stopped is tested with the networks.
     #[test]
     fn it_can_be_cancelled_at_any_time() {
         let samples = {
@@ -726,6 +728,7 @@ mod tests {
             let control = Control::new();
             let at = (part * Run::WHOLE as f64) as usize;
             control.cancel_at.store(at, Ordering::Relaxed);
+            late_points(&control.stop);
             let (found, seen) = watched(&control, || {
                 tiny().learn("mine", &samples, &options, &control)
             });
@@ -735,6 +738,12 @@ mod tests {
                 (part..1.0).contains(seen.last().unwrap()),
                 "{part}: {seen:?}"
             );
+            let steps = control.late.load(Ordering::Relaxed);
+            let points = late_points(&control.stop);
+            // Each of the two threads can be at the end of a line just then.
+            assert!(steps <= 2, "{part}: {steps} steps after the cancel");
+            // Less than the points of a single line.
+            assert!(points < 60, "{part}: {points} points after the cancel");
         }
     }
 
@@ -859,36 +868,6 @@ mod tests {
             let model = learn(&samples, &LearnOptions::default().threads(2)).model;
             assert!(Model::from_bytes(&model.to_bytes()).is_ok(), "{unit}");
         }
-    }
-
-    #[test]
-    fn cancel_ends_soon() {
-        let m = tiny();
-        let write = || m.write("abc a", &Options::default(), &Control::new());
-        let before = write().unwrap();
-        cancelled_after(&m, &good(2000), Duration::from_millis(50));
-        assert_eq!(write().unwrap(), before);
-    }
-
-    /// Learns, cancels after this time and says how long it took to end.
-    fn cancelled_after(m: &Model, samples: &[Sample], time: Duration) -> Duration {
-        let control = Control::new();
-        let (found, ended, cancelled) = std::thread::scope(|s| {
-            let learning = s.spawn(|| {
-                let found = m.learn("mine", samples, &LearnOptions::default(), &control);
-                (found, Instant::now())
-            });
-            std::thread::sleep(time);
-            assert!(!learning.is_finished(), "that was too fast to cancel");
-            let cancelled = Instant::now();
-            control.cancel();
-            let (found, ended) = learning.join().unwrap();
-            (found, ended, cancelled)
-        });
-        assert_eq!(found.err(), Some(TrainError::Cancelled));
-        let took = ended - cancelled;
-        assert!(took < Duration::from_secs(1), "{took:?}");
-        took
     }
 
     /// Every progress another thread sees while `work` runs.
@@ -1085,6 +1064,27 @@ mod tests {
         }
         let Readable { passed, tries } = report.readable;
         assert!(passed * 10 >= tries * 3, "{passed} of {tries}");
+    }
+
+    /// Learns, cancels after this time and says how long it took to end.
+    fn cancelled_after(m: &Model, samples: &[Sample], time: Duration) -> Duration {
+        let control = Control::new();
+        let (found, ended, cancelled) = std::thread::scope(|s| {
+            let learning = s.spawn(|| {
+                let found = m.learn("mine", samples, &LearnOptions::default(), &control);
+                (found, Instant::now())
+            });
+            std::thread::sleep(time);
+            assert!(!learning.is_finished(), "that was too fast to cancel");
+            let cancelled = Instant::now();
+            control.cancel();
+            let (found, ended) = learning.join().unwrap();
+            (found, ended, cancelled)
+        });
+        assert_eq!(found.err(), Some(TrainError::Cancelled));
+        let took = ended - cancelled;
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        took
     }
 
     #[test]

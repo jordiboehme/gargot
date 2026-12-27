@@ -14,6 +14,9 @@ pub struct Control {
     /// 0 never does.
     #[cfg(test)]
     pub(crate) cancel_at: AtomicUsize,
+    /// How often steps were added after the cancel.
+    #[cfg(test)]
+    pub(crate) late: AtomicUsize,
 }
 
 impl Control {
@@ -47,6 +50,9 @@ impl Control {
     }
 
     pub(crate) fn add(&self, steps: usize) {
+        #[cfg(test)]
+        self.late
+            .fetch_add(usize::from(self.is_cancelled()), Ordering::Relaxed);
         self.done.fetch_add(steps, Ordering::Relaxed);
         #[cfg(test)]
         self.cancel_when_due();

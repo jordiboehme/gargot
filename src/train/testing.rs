@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -140,8 +141,26 @@ thread_local! {
     static POINTS_LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
+/// How many points were begun after a stop, by the place of its flag: tests
+/// run side by side, each with a flag of its own.
+static LATE_POINTS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn place(stop: &AtomicBool) -> usize {
+    std::ptr::from_ref(stop).addr()
+}
+
+/// How many points were begun on any thread after `stop` was set, since this
+/// was last asked. Ask once before, as another flag can have been in its place.
+pub(crate) fn late_points(stop: &AtomicBool) -> usize {
+    let mut all = LATE_POINTS.lock().unwrap();
+    all.remove(&place(stop)).unwrap_or(0)
+}
+
 /// Called for every point a cell takes, there and back.
 pub(crate) fn count_point(stop: &AtomicBool) {
+    if stop.load(Ordering::Relaxed) {
+        *LATE_POINTS.lock().unwrap().entry(place(stop)).or_default() += 1;
+    }
     let left = POINTS_LEFT.get();
     if left == 0 {
         stop.store(true, Ordering::Relaxed);

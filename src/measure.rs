@@ -76,9 +76,9 @@ impl Model {
             let groups: Vec<_> = words.chunks(TOGETHER).collect();
             let some = |i: usize| {
                 let words = groups[i];
-                let found = measure_words(&self, words, stage.control);
+                let found = measure_words(&self, words, stage.control)?;
                 stage.add(words.len());
-                found
+                Some(found)
             };
             let all: Option<Vec<_>> = in_parallel(0..groups.len(), threads, &some)
                 .into_iter()
