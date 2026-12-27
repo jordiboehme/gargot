@@ -16,13 +16,13 @@
 //! this program names a sample only by its number in the file, from 1 on.
 
 use std::ffi::OsString;
-use std::fs::OpenOptions;
-use std::io::{IsTerminal, Write};
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use gargot::train::{Judgement, LearnOptions, Learned, Report, Sample, TrainError, Verdict};
+use gargot::train::{Judgement, LearnOptions, Learned, Report, Sample, Skip, TrainError, Verdict};
 use gargot::{Control, Model};
 use serde::Deserialize;
 
@@ -54,19 +54,32 @@ fn run(args: &[OsString]) -> Result<(), String> {
     check_free(out)?;
     let base = read_model(base)?;
     let samples = parse(&read(samples)?)?;
-    let Learned { model, report } = learn(&base, name, &samples)?;
-    save(out, &model.to_bytes())?;
+    let learned = learn(&base, name, &samples)?;
+    finish(&learned, &samples, out)
+}
 
-    let mut text = summary(&report);
+/// Saves the model first, then says how it went.
+fn finish(learned: &Learned, samples: &[Sample], out: &Path) -> Result<(), String> {
+    let Learned { model, report } = learned;
+    let (path, not_out) = save_anywhere(out, &model.to_bytes())?;
+
+    let saved = format!("The model is saved in {}", path.display());
+    tell(&format!("{}{saved}\n", summary(report)));
     if report.used < samples.len() {
-        // The new model knows the hand, so it says best which ones to look at.
-        let judged = model.judge(&samples, &Control::new());
-        text += &doubts(&judged.map_err(|e| e.to_string())?);
+        tell("Looking at the samples again\n");
+        // The new model knows the hand, so it says best which ones are wrong.
+        let judged = model.judge(samples, &Control::new());
+        let judged = judged
+            .map_err(|e| format!("{saved}, but the samples could not be looked at again: {e}"))?;
+        tell(&doubts(&judged));
     }
-    text += &format!("The new model is in {}\n", out.display());
-    // The model is saved, so it does not matter if nobody reads this.
+    // It is not where it should be, so this is still an error.
+    not_out.map_or(Ok(()), |why| Err(format!("{why}\n{saved} instead")))
+}
+
+/// The model is saved by now, so it does not matter if nobody reads this.
+fn tell(text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
-    Ok(())
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -94,6 +107,8 @@ fn parse(json: &[u8]) -> Result<Vec<Sample>, String> {
         checked: bool,
     }
 
+    // The mark some editors put before the text.
+    let json = json.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(json);
     let all: Vec<serde_json::Value> = serde_json::from_slice(json).map_err(|e| {
         if e.is_data() {
             format!("the file with the samples must be a list of {FORM}")
@@ -133,14 +148,24 @@ fn learn(base: &Model, name: &str, samples: &[Sample]) -> Result<Learned, String
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+        let learned = learning.join();
         if shown {
-            let _ = writeln!(err, "\rlearning: done ");
+            let done = matches!(learned, Ok(Ok(_)));
+            let _ = writeln!(err, "{}", if done { "\rlearning: done " } else { "" });
         }
-        learning.join()
+        learned
     });
     learned
         .map_err(|_| "the learning stopped, this is a fault in Gargot: please report it")?
-        .map_err(|e| what_to_do(&e))
+        .map_err(|e| {
+            let mut text = what_to_do(&e);
+            if let TrainError::TooLittle { .. } = e
+                && let Ok(judged) = base.judge(samples, &Control::new())
+            {
+                text = format!("{text}\n{}", doubts(&judged));
+            }
+            text.trim_end().to_owned()
+        })
 }
 
 /// The error, and how to go on.
@@ -172,66 +197,129 @@ fn summary(r: &Report) -> String {
     )
 }
 
-/// The numbers of the samples that the new model would not learn from.
+/// The numbers of the samples that are not good to learn from, and why. Never
+/// a letter of a text.
 fn doubts(judged: &[Judgement]) -> String {
-    let list = |wanted: fn(&Verdict) -> bool| {
-        let numbers = (1..).zip(judged).filter(|(_, j)| wanted(&j.verdict));
-        let numbers: Vec<String> = numbers.map(|(i, _): (usize, _)| i.to_string()).collect();
-        numbers.join(", ")
-    };
-    let wrong = list(|v| matches!(v, Verdict::Ask | Verdict::Drop));
-    let useless = list(|v| matches!(v, Verdict::Skip(_)));
+    let mut wrong = Vec::new();
+    let mut skipped: Vec<(String, Vec<String>)> = Vec::new();
+    for (i, judged) in judged.iter().enumerate() {
+        let number = (i + 1).to_string();
+        match &judged.verdict {
+            Verdict::Use => {}
+            Verdict::Ask | Verdict::Drop => wrong.push(number),
+            Verdict::Skip(skip) => {
+                let why = reason(skip);
+                match skipped.iter_mut().find(|(other, _)| *other == why) {
+                    Some((_, numbers)) => numbers.push(number),
+                    None => skipped.push((why, vec![number])),
+                }
+            }
+        }
+    }
     let mut out = String::new();
     if !wrong.is_empty() {
         out += &format!(
-            "With the new model the text seems wrong in these samples in the file: {wrong}\n\
-             Correct the text, or set \"checked\" to true if it is right\n"
+            "The text seems wrong in these samples in the file: {}\n\
+             Correct the text, or set \"checked\" to true if it is right\n",
+            wrong.join(", ")
         );
     }
-    if !useless.is_empty() {
-        out += &format!(
-            "Nothing can be learned from these samples in the file: {useless}\n\
-             They have too few letters, letters the model does not know, no ink or too much ink\n"
-        );
+    if !skipped.is_empty() {
+        out += "Nothing can be learned from these samples in the file:\n";
+        for (why, numbers) in skipped {
+            out += &format!("- {why}: {}\n", numbers.join(", "));
+        }
+        out += "Setting \"checked\" does not help them: correct them or leave them out\n";
     }
     out
 }
 
-/// An error when there is something at `out`, or no folder for it.
+fn reason(skip: &Skip) -> String {
+    match skip {
+        // Its own message names the letters.
+        Skip::UnknownLetters(_) => "the text has letters the model does not know".into(),
+        Skip::TooShort | Skip::NoInk | Skip::TooLong => skip.to_string(),
+        _ => "another reason".into(),
+    }
+}
+
+/// An error when `out` cannot be written. Tried with an empty file, as that is
+/// the only sure way to know.
 fn check_free(out: &Path) -> Result<(), String> {
-    // Also a link that leads nowhere is something.
-    if out.symlink_metadata().is_ok() {
-        return Err(exists(out));
+    let name = out.as_os_str().to_string_lossy();
+    if out.file_name().is_none() || name.ends_with(std::path::is_separator) {
+        return Err("OUT must be the name of a file, not empty and not a folder".into());
     }
+    create(out).map_err(|e| problem(out, &e))?;
+    std::fs::remove_file(out).map_err(|e| problem(out, &e))
+}
+
+/// Why `out` cannot be written, and what to do.
+fn problem(out: &Path, e: &std::io::Error) -> String {
+    let path = out.display();
     let folder = out.parent().filter(|p| !p.as_os_str().is_empty());
-    if folder.is_some_and(|folder| !folder.is_dir()) {
-        return Err(format!(
-            "the folder of {} does not exist: make it first",
-            out.display()
-        ));
+    match e.kind() {
+        ErrorKind::AlreadyExists => {
+            format!("{path} exists already and is not overwritten: choose another name")
+        }
+        ErrorKind::NotFound if folder.is_some_and(|folder| !folder.exists()) => {
+            format!("the folder of {path} does not exist: make it first")
+        }
+        _ => format!("cannot write {path}: {e}\nChoose another name or another folder"),
     }
-    Ok(())
 }
 
-fn exists(out: &Path) -> String {
-    format!(
-        "{} exists already and is not overwritten: choose another name",
-        out.display()
-    )
+/// A new file, never one that is there.
+fn create(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
 }
 
-/// Writes a new file, never over another one.
-fn save(out: &Path, bytes: &[u8]) -> Result<(), String> {
-    let new = OpenOptions::new().write(true).create_new(true).open(out);
-    let mut file = new.map_err(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => exists(out),
-        _ => format!("cannot write {}: {e}", out.display()),
-    })?;
-    file.write_all(bytes).map_err(|e| {
-        // A part of a model is of no use.
-        let _ = std::fs::remove_file(out);
-        format!("cannot write {}: {e}", out.display())
-    })
+/// Saves a learned model as `out`, and when that fails under a free name
+/// beside it: it took long to learn. Says where it is, and why it is not `out`.
+fn save_anywhere(out: &Path, bytes: &[u8]) -> Result<(PathBuf, Option<String>), String> {
+    let Err(e) = save(out, bytes) else {
+        return Ok((out.into(), None));
+    };
+    let why = problem(out, &e);
+    for number in 1..1000 {
+        let other = out.with_file_name(format!("learned-{number}.fchw"));
+        if other.symlink_metadata().is_ok() {
+            continue;
+        }
+        match save(&other, bytes) {
+            Ok(()) => return Ok((other, Some(why))),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(_) => break,
+        }
+    }
+    Err(format!(
+        "{why}\nNo other name beside it works either: the model is lost"
+    ))
+}
+
+/// Writes a new file, never over another one. It is there as a whole or not at
+/// all: the bytes go to another name first.
+fn save(out: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let now = std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_nanos();
+    let part = out.with_file_name(format!(".gargot-{}-{now}.part", std::process::id()));
+    let mut file = create(&part)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let moved = written.and_then(|()| {
+        // A move goes over what is there. This takes the name, and only the
+        // empty file made here is replaced.
+        create(out)?;
+        std::fs::rename(&part, out).inspect_err(|_| {
+            let _ = std::fs::remove_file(out);
+        })
+    });
+    if moved.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    moved
 }
 
 #[cfg(test)]
@@ -257,6 +345,15 @@ mod tests {
             let path = self.0.join(name);
             std::fs::write(&path, bytes).unwrap();
             path
+        }
+
+        /// What is in it, sorted.
+        fn names(&self) -> Vec<String> {
+            let all = std::fs::read_dir(&self.0).unwrap();
+            let name = |f: std::io::Result<std::fs::DirEntry>| f.unwrap().file_name();
+            let mut names: Vec<String> = all.map(|f| name(f).into_string().unwrap()).collect();
+            names.sort();
+            names
         }
     }
 
@@ -290,6 +387,8 @@ mod tests {
         assert_eq!(found, [expected]);
         let checked = parse(br#"[{ "text": "a", "strokes": [], "checked": true }]"#).unwrap();
         assert!(checked[0].checked);
+        // Some editors put a mark at the start of the file.
+        assert_eq!(parse(&[b"\xEF\xBB\xBF", ONE].concat()).unwrap(), found);
     }
 
     #[test]
@@ -319,11 +418,81 @@ mod tests {
         let out = folder.file("out.fchw", b"mine");
         let e = go(&[&tiny(), &samples, &out]).unwrap_err();
         assert!(e.contains("exists already"), "{e}");
-        assert!(save(&out, b"new").unwrap_err().contains("exists already"));
+        assert!(save(&out, b"new").is_err());
         assert_eq!(std::fs::read(&out).unwrap(), b"mine");
+        assert_eq!(folder.names(), ["out.fchw", "samples.json"]);
         let new = folder.0.join("new.fchw");
         save(&new, b"new").unwrap();
         assert_eq!(std::fs::read(&new).unwrap(), b"new");
+        assert_eq!(folder.names(), ["new.fchw", "out.fchw", "samples.json"]);
+    }
+
+    /// The model file is not there, so these are found before anything else.
+    #[test]
+    fn an_out_that_cannot_be_written_is_found_at_the_start() {
+        let folder = Folder::new("start");
+        let file = folder.file("samples.json", ONE);
+        let slash = format!("{}/", folder.0.join("out").display());
+        let long = folder.0.join("x".repeat(400));
+        for (out, expected) in [
+            (Path::new(""), "OUT must be the name of a file"),
+            (Path::new(&slash), "OUT must be the name of a file"),
+            (&folder.0.join(".."), "OUT must be the name of a file"),
+            (&long, "xxxx"),
+            (&file.join("out"), "samples.json"),
+            (&folder.0.join("no/out"), "make it first"),
+        ] {
+            let e = go(&[&folder.0.join("no model"), &file, out]).unwrap_err();
+            assert!(e.contains(expected), "{}: {e}", out.display());
+        }
+        check_free(&folder.0.join("out")).unwrap();
+        assert_eq!(folder.names(), ["samples.json"]);
+    }
+
+    #[test]
+    fn a_learned_model_is_never_lost() {
+        let folder = Folder::new("beside");
+        // Somebody made it while the model learned.
+        let out = folder.file("out.fchw", b"other");
+        for (name, model) in [("learned-1.fchw", b"first"), ("learned-2.fchw", b"again")] {
+            let (path, why) = save_anywhere(&out, model).unwrap();
+            assert_eq!(path, folder.0.join(name));
+            assert!(why.unwrap().contains("exists already"));
+            assert_eq!(std::fs::read(path).unwrap(), model);
+        }
+        assert_eq!(std::fs::read(&out).unwrap(), b"other");
+        let names = ["learned-1.fchw", "learned-2.fchw", "out.fchw"];
+        assert_eq!(folder.names(), names);
+        let free = folder.0.join("free.fchw");
+        assert_eq!(save_anywhere(&free, b"new").unwrap(), (free, None));
+        let e = save_anywhere(&folder.0.join("no/out"), b"new").unwrap_err();
+        assert!(e.contains("the model is lost"), "{e}");
+    }
+
+    #[test]
+    fn too_few_lines_name_the_skipped_samples() {
+        let strokes = "[[[0, 0], [1.5, 2]]]";
+        let samples = [
+            ("abca", strokes),
+            ("zabc", strokes),
+            ("ab", strokes),
+            ("abcz", strokes),
+            ("abca", "[]"),
+        ];
+        let sample = |(text, strokes)| format!(r#"{{ "text": "{text}", "strokes": {strokes} }}"#);
+        let samples = samples.map(sample).join(",");
+        let folder = Folder::new("skipped");
+        let samples = folder.file("samples.json", format!("[{samples}]").as_bytes());
+        let e = go(&[&tiny(), &samples, &folder.0.join("out")]).unwrap_err();
+        for expected in [
+            "at least 50 are needed",
+            "the text has letters the model does not know: 2, 4\n",
+            "the text has fewer than 4 letters: 3\n",
+            "there is no ink to learn from: 5\n",
+        ] {
+            assert!(e.contains(expected), "{e}");
+        }
+        assert!(!e.contains('z') && !e.contains("abc"), "{e}");
     }
 
     #[test]
@@ -350,25 +519,49 @@ mod tests {
     }
 
     #[test]
-    fn the_result_is_told_with_numbers_of_samples() {
-        let report = Report {
-            used: 60,
-            ask: 1,
-            dropped: 2,
-            rounds: 30,
-            before: 1.0,
-            after: 0.5,
-            readable: Readable {
-                passed: 62,
-                tries: 80,
-            },
+    fn the_model_is_saved_whatever_happens_to_out() {
+        let folder = Folder::new("finish");
+        let model = std::fs::read(tiny()).unwrap();
+        let learned = Learned {
+            model: Model::from_bytes(&model).unwrap(),
+            // Fewer than the samples, so it looks at them again.
+            report: Report { used: 1, ..REPORT },
         };
+        let samples = parse(ONE).unwrap();
+        let samples = vec![samples[0].clone(); 2];
+        let out = folder.0.join("out.fchw");
+        finish(&learned, &samples, &out).unwrap();
+        let e = finish(&learned, &samples, &out).unwrap_err();
+        assert!(e.contains("exists already"), "{e}");
+        assert!(e.ends_with("learned-1.fchw instead"), "{e}");
+        assert_eq!(folder.names(), ["learned-1.fchw", "out.fchw"]);
+        for name in folder.names() {
+            let saved = std::fs::read(folder.0.join(name)).unwrap();
+            assert_eq!(saved, learned.model.to_bytes());
+        }
+    }
+
+    const REPORT: Report = Report {
+        used: 60,
+        ask: 1,
+        dropped: 2,
+        rounds: 30,
+        before: 1.0,
+        after: 0.5,
+        readable: Readable {
+            passed: 62,
+            tries: 80,
+        },
+    };
+
+    #[test]
+    fn the_result_is_told_with_numbers_of_samples() {
         let expected = "Lines used: 60\n\
             Lines to look at, their text may be wrong: 1\n\
             Lines left out, their text is wrong: 2\n\
             Rounds of learning: 30\n\
             Test words that can be read: 62 of 80\n";
-        assert_eq!(summary(&report), expected);
+        assert_eq!(summary(&REPORT), expected);
 
         let judged = |verdict| Judgement {
             score: 1.0,
@@ -384,8 +577,11 @@ mod tests {
         ]
         .map(judged);
         let told = doubts(&all);
-        assert!(told.contains("samples in the file: 2, 4\n"), "{told}");
-        assert!(told.contains("samples in the file: 3\n"), "{told}");
+        assert!(
+            told.contains("seems wrong in these samples in the file: 2, 4\n"),
+            "{told}"
+        );
+        assert!(told.contains("the model does not know: 3\n"), "{told}");
         // Not even a letter of a text.
         assert!(!told.contains('ü'), "{told}");
         assert_eq!(doubts(&all[..1]), "");
