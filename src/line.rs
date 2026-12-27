@@ -135,7 +135,7 @@ impl Options {
 
 impl Model {
     /// Writes one line of text by hand. `control` tells another thread how
-    /// far it is, and stops it. It takes a few seconds, so call it away from
+    /// far it is, and stops it. It can take seconds, so call it away from
     /// a window or an async task. One model can write several lines at once.
     ///
     /// ```no_run

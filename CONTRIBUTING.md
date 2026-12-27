@@ -32,6 +32,10 @@ cargo run --release --features tools --example sheet -- sheet out/ductus-base-1.
 
 The network code is written from [the paper by Alex Graves](https://arxiv.org/abs/1308.0850) and from the names and sizes in the model files. Please don't copy or translate code from other projects. Dependencies must have a permissive or MPL license, and their version should be as low as it works, because apps pin their own.
 
+## Unsafe code
+
+The multiplications in `src/kernel.rs` use the vector instructions of the processor, and that needs `unsafe`. It is the only file where it is allowed. Every `unsafe` block says why it is safe, and there is always a way in plain Rust for processors without these instructions.
+
 ## Add a model
 
 1. Write `models/<name>.json`. It pins the commit and the checksums of the source files, and the checksum of the finished model.
