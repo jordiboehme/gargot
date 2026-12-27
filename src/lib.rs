@@ -18,12 +18,14 @@
 //! A model you trained with Ductus works too: [`Model::with_writer`] and
 //! [`Model::measured`].
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 mod capitals;
 mod checkpoint;
 mod control;
+#[allow(unsafe_code, dead_code)]
+mod kernel;
 mod letters;
 mod line;
 mod marks;
