@@ -338,12 +338,14 @@ fn write_parts(
             },
         })
         .collect();
-    let write = |i: usize, seeds: &[u64], stop: &[&AtomicBool]| match &parts[own[i]] {
+    let write = |i: usize, seeds: &[u64]| match &parts[own[i]] {
         Part::Net { text, extra } => {
             let letters: Vec<char> = text.chars().collect();
-            try_part(m, &letters, extra, bias, seeds, stop)
+            try_part(m, &letters, extra, bias, seeds, &control.stop)
         }
-        Part::Capital { letter, extra } => try_letter(m, *letter, extra, bias, seeds, stop),
+        Part::Capital { letter, extra } => {
+            try_letter(m, *letter, extra, bias, seeds, &control.stop)
+        }
         Part::Sign(_) | Part::Space => Some(Vec::new()),
     };
     let tries = in_rounds(&work, threads, control, &Try::passes, &write)?;
@@ -368,7 +370,7 @@ fn try_letter(
     extra: &[(usize, Extra)],
     bias: f32,
     seeds: &[u64],
-    cancel: &[&AtomicBool],
+    cancel: &AtomicBool,
 ) -> Option<Vec<Try>> {
     let all = write_capitals(m, letter, cap_height(m), bias, seeds, cancel)?;
     let all = all.into_iter().map(|(strokes, score)| {
@@ -456,7 +458,7 @@ fn try_part(
     extra: &[(usize, Extra)],
     bias: f32,
     seeds: &[u64],
-    cancel: &[&AtomicBool],
+    cancel: &AtomicBool,
 ) -> Option<Vec<Try>> {
     // `unknown` made sure that each has a number.
     let number = |c: &char| m.alphabet().iter().position(|a| a == c);
@@ -745,7 +747,15 @@ mod tests {
         let extra = [(1, Extra::Mark(crate::letters::Mark::Acute))];
         let mut unclear = 0;
         for seed in 0..20 {
-            let one = try_part(&tiny(), &['b', 'a', 'c'], &extra, 1.0, &[seed], &[]).unwrap();
+            let one = try_part(
+                &tiny(),
+                &['b', 'a', 'c'],
+                &extra,
+                1.0,
+                &[seed],
+                &AtomicBool::new(false),
+            )
+            .unwrap();
             for at in one[0].letters.iter().filter(|l| !l.clear) {
                 unclear += 1;
                 assert!(at.bounds.y1.abs() < 0.3 * x_height(&tiny()), "{seed}");
@@ -780,9 +790,8 @@ mod tests {
     fn best_of(one: impl Fn(usize) -> Try + Sync) -> Written {
         let extra = [(1, Extra::Mark(crate::letters::Mark::Acute))];
         let number = |seed: &u64| (0..TRIES).find(|i| Rng::derive(5, *i as u64) == *seed);
-        let make = |_: usize, seeds: &[u64], _: &[&AtomicBool]| {
-            Some(seeds.iter().map(|s| one(number(s).unwrap())).collect())
-        };
+        let make =
+            |_: usize, seeds: &[u64]| Some(seeds.iter().map(|s| one(number(s).unwrap())).collect());
         let work = [Work {
             seed: 5,
             round: ROUND,

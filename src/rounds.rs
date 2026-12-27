@@ -1,11 +1,14 @@
 //! Which tries are made, and on which thread. Every part of a line is tried in
-//! rounds until one try of a round passes. Free threads start later rounds
-//! early, and what they made is dropped when an earlier round passed. So the
+//! rounds until one try of a round passes. A round is always whole, so the
 //! number of threads changes the time, but never the result.
+//!
+//! Free threads do not start a later round early: it is seldom needed, and it
+//! slows down the others.
 
+use std::ops::Range;
 use std::panic::resume_unwind;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use crate::control::Control;
 use crate::net::Rng;
@@ -22,112 +25,138 @@ pub(crate) struct Work {
 
 /// How far a part is.
 struct Progress<T> {
-    /// The next try to start, and how many are started together.
+    /// The next try to start, and how many go side by side in this round.
     next: usize,
     together: usize,
-    /// How many tries are needed: the rounds up to the first that passed.
-    needed: usize,
-    /// What was made, by the number of the try.
+    /// What was made, by the number of the try, up to the end of this round.
     made: Vec<Option<T>>,
-    /// How many tries `Control` knows of.
-    counted: usize,
 }
 
-/// Whether one of the flags is set.
-pub(crate) fn is_set(flags: &[&AtomicBool]) -> bool {
-    flags.iter().any(|f| f.load(Ordering::Relaxed))
+impl<T> Progress<T> {
+    fn round_is_done(&self) -> bool {
+        self.made.iter().all(Option::is_some)
+    }
+}
+
+/// All parts, and those that need no more tries.
+struct Parts<T> {
+    all: Vec<Progress<T>>,
+    done: Vec<bool>,
+    /// A thread panicked or the work was cancelled.
+    broken: bool,
+}
+
+impl<T> Parts<T> {
+    /// The tries to make next, or `None` when all that is needed runs already.
+    /// The part with the fewest tries goes first.
+    fn next(&mut self, work: &[Work], threads: usize) -> Option<(usize, Range<usize>)> {
+        let open = self.done.iter().filter(|done| !**done).count();
+        let ready = self.all.iter().enumerate().filter(|(i, p)| {
+            let runs = p.next == p.made.len() && !p.round_is_done();
+            !self.done[*i] && !runs
+        });
+        let (part, _) = ready.min_by_key(|(i, p)| (p.next / work[*i].round, *i))?;
+        let p = &mut self.all[part];
+        if p.next == p.made.len() {
+            // Side by side is faster for one thread, but more threads are
+            // faster still.
+            let round = work[part].round;
+            p.together = round.div_ceil((threads / open).max(1));
+            p.made.extend((0..round).map(|_| None));
+        }
+        let first = p.next;
+        p.next = (first + p.together).min(p.made.len());
+        Some((part, first..p.next))
+    }
+}
+
+/// Wakes the others up when its thread panics, as they would wait forever.
+struct Alarm<'a, T>(&'a Mutex<Parts<T>>, &'a Condvar);
+
+impl<T> Drop for Alarm<'_, T> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Ok(mut parts) = self.0.lock() {
+                parts.broken = true;
+            }
+            self.1.notify_all();
+        }
+    }
 }
 
 /// Tries every part until a round has a try that `passes`. Gives the tries of
 /// each part in order, up to the end of that round. `write` makes tries of a
-/// part side by side, one for each seed, and gives `None` when one of the
-/// flags was set meanwhile. `None` when `control` was cancelled.
+/// part side by side, one for each seed, and gives `None` when `control` was
+/// cancelled. Then all is `None`.
 pub(crate) fn in_rounds<T: Send>(
-    parts: &[Work],
+    work: &[Work],
     threads: usize,
     control: &Control,
     passes: &(impl Fn(&T) -> bool + Sync),
-    write: &(impl Fn(usize, &[u64], &[&AtomicBool]) -> Option<Vec<T>> + Sync),
+    write: &(impl Fn(usize, &[u64]) -> Option<Vec<T>> + Sync),
 ) -> Option<Vec<Vec<T>>> {
-    control.start(parts.len() * TRIES);
+    control.start(work.len() * TRIES);
     let threads = threads.max(1);
-    // Side by side is faster for one thread, but more threads are faster
-    // still.
-    let share = (threads / parts.len().max(1)).max(1);
-    let start = |p: &Work| Progress {
+    let start = |_: &Work| Progress {
         next: 0,
-        together: p.round.div_ceil(share),
-        needed: TRIES,
-        made: (0..TRIES).map(|_| None).collect(),
-        counted: 0,
+        together: 1,
+        made: Vec::new(),
     };
-    let progress: Mutex<Vec<Progress<T>>> = Mutex::new(parts.iter().map(start).collect());
-    // One flag for each try. Those of a round are set together.
-    let stops: Vec<Vec<AtomicBool>> = parts
-        .iter()
-        .map(|_| (0..TRIES).map(|_| AtomicBool::new(false)).collect())
-        .collect();
+    let parts = Mutex::new(Parts {
+        all: work.iter().map(start).collect(),
+        done: vec![false; work.len()],
+        broken: false,
+    });
+    let changed = Condvar::new();
 
-    let work = || {
-        while !control.is_cancelled() {
-            let Some((part, tries)) = next(parts, &mut progress.lock().unwrap()) else {
-                return;
-            };
-            let Work { seed, round } = parts[part];
-            let seeds: Vec<u64> = tries.clone().map(|i| Rng::derive(seed, i as u64)).collect();
-            let stop = [&control.stop, &stops[part][tries.start]];
-            let Some(made) = write(part, &seeds, &stop) else {
+    let run = || {
+        let _alarm = Alarm(&parts, &changed);
+        let mut now = parts.lock().unwrap();
+        while !now.broken && now.done.contains(&false) {
+            let Some((part, tries)) = now.next(work, threads) else {
+                now = changed.wait(now).unwrap();
                 continue;
             };
-            let p = &mut progress.lock().unwrap()[part];
-            if made.iter().any(passes) {
-                p.needed = p.needed.min((tries.start / round + 1) * round);
-                for stop in &stops[part][p.needed..] {
-                    stop.store(true, Ordering::Relaxed);
-                }
+            drop(now);
+            let seed = work[part].seed;
+            let seeds: Vec<u64> = tries.clone().map(|i| Rng::derive(seed, i as u64)).collect();
+            let made = write(part, &seeds).filter(|_| !control.is_cancelled());
+            now = parts.lock().unwrap();
+            let Some(made) = made else {
+                now.broken = true;
+                changed.notify_all();
+                return;
+            };
+            let p = &mut now.all[part];
+            for (to, one) in p.made[tries].iter_mut().zip(made) {
+                *to = Some(one);
             }
-            for (i, one) in tries.zip(made) {
-                p.made[i] = Some(one);
+            if p.round_is_done() {
+                let whole = p.made.len();
+                let round = work[part].round;
+                let passed = p.made[whole - round..].iter().flatten().any(passes);
+                let done = passed || whole >= TRIES;
+                // The other rounds are not needed.
+                control.add(if done { TRIES - whole + round } else { round });
+                now.done[part] = done;
+                changed.notify_all();
             }
-            let whole = p.made.iter().take_while(|t| t.is_some()).count();
-            // The other rounds are not needed.
-            let done = if whole >= p.needed { TRIES } else { whole };
-            control.add(done - p.counted);
-            p.counted = done;
         }
     };
     std::thread::scope(|s| {
-        let running: Vec<_> = (0..threads.min(parts.len() * TRIES))
-            .map(|_| s.spawn(work))
+        let running: Vec<_> = (0..threads.min(work.iter().map(|w| w.round).sum()))
+            .map(|_| s.spawn(run))
             .collect();
         for r in running {
             r.join().unwrap_or_else(|panic| resume_unwind(panic));
         }
     });
-    let all = progress.into_inner().unwrap().into_iter();
-    all.map(|p| p.made.into_iter().take(p.needed).collect())
-        .collect()
-}
-
-/// The tries to make next: the earliest round first, and there a part that
-/// surely needs it before one whose earlier tries still run.
-fn next<T>(
-    parts: &[Work],
-    progress: &mut [Progress<T>],
-) -> Option<(usize, std::ops::Range<usize>)> {
-    let open = progress
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.next < p.needed);
-    let (part, _) = open.min_by_key(|(i, p)| {
-        let round = p.next / parts[*i].round;
-        let before = &p.made[..round * parts[*i].round];
-        (round, before.iter().any(Option::is_none), *i)
-    })?;
-    let p = &mut progress[part];
-    let first = p.next;
-    p.next += p.together;
-    Some((part, first..p.next))
+    let parts = parts.into_inner().unwrap();
+    if parts.broken {
+        return None;
+    }
+    let all = parts.all.into_iter();
+    all.map(|p| p.made.into_iter().collect()).collect()
 }
 
 /// `f` of every number, in order, on up to `threads` threads. Each thread
@@ -183,8 +212,8 @@ mod tests {
     }
 
     #[test]
-    fn a_later_round_never_wins_over_an_earlier_pass() {
-        // Try 5 passes slowly. Tries 8 and later pass at once and better.
+    fn no_round_starts_after_a_pass() {
+        // Try 5 passes. Later ones would be better.
         let score = |i: usize| match i {
             0..5 => 0.9,
             5 => 0.1,
@@ -192,15 +221,18 @@ mod tests {
             _ => 0.01,
         };
         for threads in [1, 2, 4, 16] {
-            let write = |part: usize, seeds: &[u64], _: &[&AtomicBool]| {
+            let last = AtomicUsize::new(0);
+            let write = |part: usize, seeds: &[u64]| {
                 let all: Vec<usize> = seeds.iter().map(|s| number(part, *s)).collect();
-                std::thread::sleep(Duration::from_millis(if all[0] < 8 { 20 } else { 1 }));
+                last.fetch_max(all[all.len() - 1], Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(2));
                 Some(all.into_iter().map(score).collect())
             };
             let control = Control::new();
             let found = in_rounds(&parts(&[4]), threads, &control, &|t| *t < 0.15, &write);
             let expected: Vec<f64> = (0..8).map(score).collect();
             assert_eq!(found, Some(vec![expected]), "{threads} threads");
+            assert_eq!(last.into_inner(), 7, "{threads} threads");
             assert_eq!(control.progress(), 1.0);
         }
     }
@@ -208,7 +240,7 @@ mod tests {
     #[test]
     fn a_part_that_never_passes_gets_all_tries() {
         for threads in [1, 3, 40] {
-            let write = |part: usize, seeds: &[u64], _: &[&AtomicBool]| {
+            let write = |part: usize, seeds: &[u64]| {
                 Some(seeds.iter().map(|s| (part, number(part, *s))).collect())
             };
             let control = Control::new();
@@ -226,7 +258,7 @@ mod tests {
     fn busiest(sizes: &[usize], threads: usize) -> (usize, usize) {
         let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let beside = AtomicUsize::new(0);
-        let write = |_: usize, seeds: &[u64], _: &[&AtomicBool]| {
+        let write = |_: usize, seeds: &[u64]| {
             most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
             beside.fetch_max(seeds.len(), Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(2));
@@ -252,8 +284,8 @@ mod tests {
     #[test]
     fn cancel_ends_inside_a_round() {
         let control = Control::new();
-        let write = |_: usize, _: &[u64], stop: &[&AtomicBool]| -> Option<Vec<f64>> {
-            while !is_set(stop) {
+        let write = |_: usize, _: &[u64]| -> Option<Vec<f64>> {
+            while !control.is_cancelled() {
                 std::thread::yield_now();
             }
             None
@@ -269,24 +301,35 @@ mod tests {
     }
 
     #[test]
-    fn a_round_that_is_not_needed_is_stopped() {
-        // Only the first round ends by itself.
-        let write = |part: usize, seeds: &[u64], stop: &[&AtomicBool]| {
-            if number(part, seeds[0]) < 4 {
-                return Some(vec![0.0; seeds.len()]);
+    #[should_panic(expected = "broken")]
+    fn a_panic_leaves_nobody_waiting() {
+        let write = |part: usize, seeds: &[u64]| {
+            if number(part, seeds[0]) == 0 {
+                panic!("broken");
             }
-            while !is_set(stop) {
-                std::thread::yield_now();
-            }
-            None
+            Some(vec![0.0; seeds.len()])
         };
-        let found = in_rounds(&parts(&[4]), 16, &Control::new(), &|_| true, &write);
-        assert_eq!(found, Some(vec![vec![0.0; 4]]));
+        in_rounds(&parts(&[4]), 4, &Control::new(), &|_| false, &write);
+    }
+
+    #[test]
+    fn the_last_part_gets_all_threads() {
+        // The first part passes at once, the second one never does.
+        let alone = AtomicUsize::new(0);
+        let write = |part: usize, seeds: &[u64]| {
+            if part == 1 && number(part, seeds[0]) >= 12 {
+                alone.fetch_max(seeds.len(), Ordering::SeqCst);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            Some(vec![part; seeds.len()])
+        };
+        in_rounds(&parts(&[4, 4]), 4, &Control::new(), &|p| *p == 0, &write).unwrap();
+        assert_eq!(alone.into_inner(), 1);
     }
 
     #[test]
     fn no_parts_are_no_work() {
-        let write = |_: usize, _: &[u64], _: &[&AtomicBool]| Some(vec![0.0]);
+        let write = |_: usize, _: &[u64]| Some(vec![0.0]);
         let found = in_rounds(&[], 4, &Control::new(), &|_| true, &write);
         assert_eq!(found, Some(Vec::new()));
     }

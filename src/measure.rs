@@ -103,7 +103,7 @@ fn measure_words(m: &Model, words: &[&str], seed: u64, control: &Control) -> Opt
     let texts: Vec<Vec<usize>> = words.iter().map(|w| text(w).unwrap_or_default()).collect();
     let each: Vec<&[usize]> = texts.iter().map(Vec::as_slice).collect();
     let seeds = vec![seed; words.len()];
-    let pieces = write_many(m, &each, 1.3, &seeds, &[&control.stop])?;
+    let pieces = write_many(m, &each, 1.3, &seeds, &control.stop)?;
     let all = words.iter().zip(&pieces);
     Some(all.map(|(word, piece)| measure(word, piece)).collect())
 }

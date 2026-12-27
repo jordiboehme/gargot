@@ -52,15 +52,14 @@ fn words(letter: char) -> &'static [&'static str] {
 }
 
 /// `letter` written once for each of the `seeds`, side by side: one cap
-/// height high on y = 0, and its score. `None` when one of the flags in
-/// `cancel` was set meanwhile.
+/// height high on y = 0, and its score. `None` when `cancel` was set meanwhile.
 pub(crate) fn write_capitals(
     m: &Model,
     letter: char,
     cap_height: f64,
     bias: f32,
     seeds: &[u64],
-    cancel: &[&AtomicBool],
+    cancel: &AtomicBool,
 ) -> Option<Vec<(Strokes, f32)>> {
     let choice = words(letter);
     let mut rngs: Vec<Rng> = seeds.iter().map(|s| Rng::new(Rng::derive(*s, 1))).collect();
@@ -145,7 +144,8 @@ mod tests {
         let mut weak = Vec::new();
         for letter in 'A'..='Z' {
             let seeds: Vec<u64> = (0..tries).collect();
-            let all = write_capitals(&m, letter, cap, 1.3, &seeds, &[]).unwrap();
+            let all =
+                write_capitals(&m, letter, cap, 1.3, &seeds, &AtomicBool::new(false)).unwrap();
             let good = all.iter().filter(|t| t.1 < crate::reader::PASS).count();
             println!("{letter} {good} of {tries}");
             if good == 0 {
@@ -162,7 +162,8 @@ mod tests {
         // These tries kept the end of the e of "the" that is before them.
         for (letter, seed) in [('M', 288), ('T', 462)] {
             let cap = m.header().cap_height;
-            let all = write_capitals(&m, letter, cap, 1.3, &[seed], &[]).unwrap();
+            let all =
+                write_capitals(&m, letter, cap, 1.3, &[seed], &AtomicBool::new(false)).unwrap();
             let strokes = &all[0].0;
             let width = around(strokes.0.iter().flatten().map(|p| p.0))
                 .unwrap()

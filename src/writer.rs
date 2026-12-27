@@ -2,13 +2,12 @@
 //! step at a time, looks at the letter it is writing through a soft window
 //! over the text, and says when the text is done.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kurbo::Point;
 
 use crate::model::Model;
 use crate::net::{Cell, CellState, Linear, Rng, sigmoid, swap_remove_row};
-use crate::rounds::is_set;
 
 /// No real pen step is near this, in standard units.
 const LARGEST_STEP: f32 = 1e4;
@@ -232,13 +231,13 @@ impl Try {
 
 /// Writes each of the `texts` (numbers of the alphabet) once, with its own
 /// seed. A text comes out the same whatever is written beside it. `None` when
-/// one of the flags in `cancel` was set meanwhile.
+/// `cancel` was set meanwhile.
 pub(crate) fn write_many(
     m: &Model,
     texts: &[&[usize]],
     bias: f32,
     seeds: &[u64],
-    cancel: &[&AtomicBool],
+    cancel: &AtomicBool,
 ) -> Option<Vec<Ink>> {
     let mut done: Vec<Ink> = texts.iter().map(|_| Ink { points: Vec::new() }).collect();
     let all = texts.iter().zip(seeds).enumerate();
@@ -256,7 +255,7 @@ pub(crate) fn write_many(
     let mut texts: Vec<&[usize]> = tries.iter().map(|t| texts[t.index]).collect();
     let mut x = vec![[0.0; 3]; tries.len()];
     while !tries.is_empty() {
-        if is_set(cancel) {
+        if cancel.load(Ordering::Relaxed) {
             return None;
         }
         let (out, looked_at) = writer.step(&texts, &x, &mut state);
@@ -281,7 +280,7 @@ pub(crate) fn write_many(
 /// Writes one text.
 #[cfg(test)]
 pub(crate) fn write(m: &Model, text: &[usize], bias: f32, seed: u64) -> Ink {
-    let all = write_many(m, &[text], bias, &[seed], &[]);
+    let all = write_many(m, &[text], bias, &[seed], &AtomicBool::new(false));
     all.and_then(|mut all| all.pop()).expect("nobody cancels")
 }
 
@@ -324,14 +323,22 @@ mod tests {
     fn side_by_side_writes_the_same() {
         let texts: [&[usize]; 5] = [&[1, 2, 3], &[2], &[], &[1, 2, 0, 3], &[3, 3]];
         for m in [tiny(), senseless()] {
-            let together = write_many(&m, &texts, 0.8, &[0, 1, 2, 3, 4], &[]).unwrap();
+            let together =
+                write_many(&m, &texts, 0.8, &[0, 1, 2, 3, 4], &AtomicBool::new(false)).unwrap();
             assert_eq!(together.len(), 5);
             for (seed, (text, ink)) in texts.iter().zip(&together).enumerate() {
                 let alone = write(&m, text, 0.8, seed as u64);
                 assert_eq!(*ink, alone, "{text:?}");
             }
         }
-        let long = write_many(&tiny(), &texts, 0.8, &[0, 1, 2, 3, 4], &[]).unwrap();
+        let long = write_many(
+            &tiny(),
+            &texts,
+            0.8,
+            &[0, 1, 2, 3, 4],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let mut lengths: Vec<usize> = long.iter().map(|i| i.points.len()).collect();
         lengths.dedup();
         assert!(lengths.len() > 2, "{lengths:?}");
@@ -358,7 +365,7 @@ mod tests {
     #[test]
     fn cancel_stops_it() {
         assert_eq!(
-            write_many(&tiny(), &[&[1, 2]], 1.0, &[1], &[&AtomicBool::new(true)]),
+            write_many(&tiny(), &[&[1, 2]], 1.0, &[1], &AtomicBool::new(true)),
             None
         );
     }

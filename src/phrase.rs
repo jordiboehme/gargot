@@ -6,14 +6,13 @@
 //! common words, and only its own strokes are kept.
 
 use std::ops::Range;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kurbo::{Affine, Point};
 
 use crate::marks::around;
 use crate::model::Model;
 use crate::reader::{Reading, read_as, read_many};
-use crate::rounds::is_set;
 use crate::writer::{self, Ink, InkPoint};
 
 /// What stands around the text.
@@ -48,13 +47,13 @@ pub(crate) struct Piece {
 }
 
 /// Writes each of the `texts` (numbers of the alphabet) once, side by side.
-/// `None` when one of the flags in `cancel` was set meanwhile.
+/// `None` when `cancel` was set meanwhile.
 pub(crate) fn write_many(
     m: &Model,
     texts: &[&[usize]],
     bias: f32,
     seeds: &[u64],
-    cancel: &[&AtomicBool],
+    cancel: &AtomicBool,
 ) -> Option<Vec<Piece>> {
     let start = frame(m).0.len();
     let all = write_framed(m, texts, bias, seeds, cancel)?;
@@ -89,14 +88,14 @@ fn write_framed(
     texts: &[&[usize]],
     bias: f32,
     seeds: &[u64],
-    cancel: &[&AtomicBool],
+    cancel: &AtomicBool,
 ) -> Option<Vec<Framed>> {
     let (before, after) = frame(m);
     let phrases = texts.iter().map(|text| [&before, *text, &after].concat());
     let phrases: Vec<Vec<usize>> = phrases.collect();
     let each: Vec<&[usize]> = phrases.iter().map(Vec::as_slice).collect();
     let inks = writer::write_many(m, &each, bias, seeds, cancel)?;
-    if is_set(cancel) {
+    if cancel.load(Ordering::Relaxed) {
         return None;
     }
     let tries: Vec<(&Ink, &[usize])> = inks.iter().zip(each).collect();
@@ -151,13 +150,13 @@ fn numbers(m: &Model, text: &str) -> Option<Vec<usize>> {
 /// Writes each of the `words` once, side by side, and keeps its first letter
 /// only. The score is that of the word, and 1 more when the letter alone looks
 /// like another one. It is infinite when the letter cannot be told from the
-/// rest. `None` when one of the flags in `cancel` was set.
+/// rest. `None` when `cancel` was set.
 pub(crate) fn write_first_many(
     m: &Model,
     words: &[&str],
     bias: f32,
     seeds: &[u64],
-    cancel: &[&AtomicBool],
+    cancel: &AtomicBool,
 ) -> Option<Vec<Piece>> {
     let start = frame(m).0.len();
     let text = |word: &&str| {
@@ -360,7 +359,7 @@ mod tests {
     use crate::testing::{real_model, tiny};
 
     fn write(m: &Model, text: &[usize], bias: f32, seed: u64) -> Piece {
-        write_many(m, &[text], bias, &[seed], &[])
+        write_many(m, &[text], bias, &[seed], &AtomicBool::new(false))
             .unwrap()
             .remove(0)
     }
@@ -517,7 +516,7 @@ mod tests {
     fn a_model_without_the_carrier_letters_writes_alone() {
         let piece = write(&tiny(), &[1, 2], 1.0, 3);
         assert!(piece.strokes.0.iter().flatten().all(|p| p.1 < 2));
-        assert!(write_many(&tiny(), &[&[1]], 1.0, &[3], &[&AtomicBool::new(true)]).is_none());
+        assert!(write_many(&tiny(), &[&[1]], 1.0, &[3], &AtomicBool::new(true)).is_none());
     }
 
     #[test]
