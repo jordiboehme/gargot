@@ -3,7 +3,7 @@
 
 use super::sample::{Prepared, Scale, prepare};
 use super::{Sample, Skip, TrainError};
-use crate::control::Control;
+use crate::control::{Control, Stage};
 use crate::measure::WORDS;
 use crate::model::Model;
 use crate::phrase::numbers;
@@ -19,7 +19,7 @@ const TOGETHER: usize = 4;
 /// What to do with a sample.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// The text is right: learn from it.
+    /// The text is right, or [checked](Sample::checked): learn from it.
     Use,
     /// It may be right: a person should look at it.
     Ask,
@@ -29,7 +29,8 @@ pub enum Verdict {
     Skip(Skip),
 }
 
-/// How one sample reads. Lower numbers are better.
+/// How one sample reads. Lower numbers are better. They can only be compared
+/// when all samples of the call have the same unit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Judgement {
     /// The CTC loss per letter of the text. Infinite when the ink cannot
@@ -58,7 +59,6 @@ impl Limits {
         share: 0.7,
     };
     /// For a reader that has learned from this person.
-    #[expect(dead_code, reason = "only the second look at the lines uses it")]
     pub(crate) const AGAIN: Limits = Limits {
         score: 1.0,
         share: 0.4,
@@ -128,19 +128,19 @@ fn ink(line: &Prepared, scale: &Scale) -> Ink {
     }
 }
 
-/// Judges each line with the reader of `m`, against the texts of the other
-/// lines. Adds one step to `control` for each line.
+/// Judges each line on `scale` with the reader of `m`, against the texts of
+/// the other lines. `stage` has one step for each line.
 pub(crate) fn judge_lines(
     m: &Model,
     lines: &[&Prepared],
+    scale: &Scale,
     limits: Limits,
-    control: &Control,
+    threads: usize,
+    stage: Stage,
 ) -> Result<Vec<Judgement>, TrainError> {
-    if control.is_cancelled() {
+    if stage.control.is_cancelled() {
         return Err(TrainError::Cancelled);
     }
-    // The unit of the strokes is unknown, so not the scale of the model.
-    let scale = Scale::of(lines);
     let texts: Vec<&[usize]> = lines.iter().map(|line| &line.text[..]).collect();
     // Words the model cannot write are left out.
     let words: Vec<Vec<usize>> = WORDS.iter().filter_map(|w| numbers(m, w)).collect();
@@ -149,37 +149,52 @@ pub(crate) fn judge_lines(
         let range = i * TOGETHER..lines.len().min((i + 1) * TOGETHER);
         let inks: Vec<Ink> = lines[range.clone()]
             .iter()
-            .map(|line| ink(line, &scale))
+            .map(|line| ink(line, scale))
             .collect();
         let inks: Vec<&Ink> = inks.iter().collect();
-        let all = log_probs(m, &inks, &control.stop)?;
-        let judged = texts[range].iter().zip(all).map(|(right, log_probs)| {
-            let own = score(&log_probs, right);
+        let all = log_probs(m, &inks, &stage.control.stop)?;
+        let judge = |(line, log_probs): (&&Prepared, Vec<Vec<f32>>)| {
+            let right = &line.text[..];
+            // Reading a long line against many texts takes a while.
+            let read = |text: &[usize]| {
+                let go_on = !stage.control.is_cancelled();
+                go_on.then(|| score(&log_probs, text))
+            };
+            let own = read(right)?;
             let fillers = fillers(right.len(), &words, &space);
             let fillers: Vec<&[usize]> = fillers.iter().map(Vec::as_slice).collect();
             let wrong = wrong_texts(right, &texts, &fillers)
                 .into_iter()
-                .map(|text| score(&log_probs, text))
-                .fold(f32::INFINITY, f32::min);
-            control.add(1);
-            Judgement {
+                .map(read)
+                .try_fold(f32::INFINITY, |best, score| Some(best.min(score?)))?;
+            stage.add(1);
+            Some(Judgement {
                 score: own,
                 wrong,
-                verdict: limits.verdict(own, wrong),
-            }
-        });
-        Some(judged.collect::<Vec<_>>())
+                verdict: if line.checked && own.is_finite() {
+                    Verdict::Use
+                } else {
+                    limits.verdict(own, wrong)
+                },
+            })
+        };
+        lines[range]
+            .iter()
+            .zip(all)
+            .map(judge)
+            .collect::<Option<Vec<_>>>()
     };
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let groups = lines.len().div_ceil(TOGETHER);
     let all: Option<Vec<_>> = in_parallel(0..groups, threads, &some).into_iter().collect();
-    Ok(all.ok_or(TrainError::Cancelled)?.concat())
+    let all = all.ok_or(TrainError::Cancelled)?;
+    stage.finish();
+    Ok(all.concat())
 }
 
 impl Model {
     /// Says for each sample whether its text is what the ink says, in the
-    /// order of the samples. It can take a while; `control` tells another
-    /// thread how far it is, and stops it.
+    /// order of the samples. All of them must have the same unit. It can take
+    /// a while; `control` tells another thread how far it is, and stops it.
     pub fn judge(
         &self,
         samples: &[Sample],
@@ -187,9 +202,12 @@ impl Model {
     ) -> Result<Vec<Judgement>, TrainError> {
         let prepared: Vec<_> = samples.iter().map(|s| prepare(self, s)).collect();
         let lines: Vec<&Prepared> = prepared.iter().flatten().collect();
-        control.start(lines.len());
-        let mut judged = judge_lines(self, &lines, Limits::FIRST, control)?.into_iter();
-        control.finish();
+        // The unit of the strokes is unknown, so not the scale of the model.
+        let scale = Scale::of(&lines);
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let stage = control.whole(lines.len());
+        let mut judged =
+            judge_lines(self, &lines, &scale, Limits::FIRST, threads, stage)?.into_iter();
         let in_place = prepared.into_iter().map(|line| match line {
             Ok(_) => judged.next().expect("one for each line"),
             Err(skip) => Judgement {
@@ -214,6 +232,7 @@ mod tests {
         Sample {
             text: text.into(),
             strokes: vec![(0..points).map(at).collect()],
+            checked: false,
         }
     }
 
@@ -376,6 +395,21 @@ mod tests {
     }
 
     #[test]
+    fn a_checked_line_is_used_when_the_ink_can_hold_it() {
+        let samples = [sample("abcabc", 60), sample("cab.", 60), sample("abca", 3)];
+        let unsure = judge(&samples);
+        assert!(unsure.iter().all(|j| j.verdict != Verdict::Use));
+        let checked = |s: Sample| Sample { checked: true, ..s };
+        let found = judge(&samples.map(checked));
+        let verdicts = found.iter().map(|j| j.verdict.clone());
+        let expected = [Verdict::Use, Verdict::Use, Verdict::Drop];
+        assert_eq!(verdicts.collect::<Vec<_>>(), expected);
+        for (a, b) in found.iter().zip(&unsure) {
+            assert_eq!((a.score, a.wrong), (b.score, b.wrong));
+        }
+    }
+
+    #[test]
     fn very_few_samples_work() {
         assert_eq!(judge(&[]), []);
         assert_eq!(judge(&[sample("abca", 40)]).len(), 1);
@@ -404,6 +438,7 @@ mod tests {
         Sample {
             text: text.into(),
             strokes: line.strokes,
+            checked: false,
         }
     }
 

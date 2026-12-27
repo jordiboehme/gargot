@@ -16,8 +16,13 @@ pub struct Sample {
     /// What was written.
     pub text: String,
     /// The pen strokes as x, y in any unit, y goes down, in the order they
-    /// were written.
+    /// were written. All samples of one call must have the same unit.
     pub strokes: Vec<Vec<[f64; 2]>>,
+    /// Whether the text is known to be right: a person confirmed it, or
+    /// copied it from a practice page. Such a line is learned from even when
+    /// the reader is not sure or likes another text better. Only ink that
+    /// cannot hold the text is still dropped.
+    pub checked: bool,
 }
 
 /// Why a sample cannot be learned from.
@@ -48,6 +53,8 @@ pub(crate) struct Prepared {
     /// and 1.0 for the lift when the pen lifts after the point. The first
     /// step is 0, 0.
     pub points: Vec<[f32; 3]>,
+    /// As in the sample.
+    pub checked: bool,
 }
 
 /// Cleans the text and thins the ink of `s` for the model `m`.
@@ -71,7 +78,11 @@ pub(crate) fn prepare(m: &Model, s: &Sample) -> Result<Prepared, Skip> {
     if points.len() > MOST_POINTS {
         return Err(Skip::TooLong);
     }
-    Ok(Prepared { text, points })
+    Ok(Prepared {
+        text,
+        points,
+        checked: s.checked,
+    })
 }
 
 /// The number of each letter of `line` in the alphabet of `m`.
@@ -128,7 +139,6 @@ pub(crate) struct Line {
 }
 
 impl Line {
-    #[cfg_attr(not(test), expect(dead_code, reason = "the training will use it"))]
     pub(crate) fn new(scale: &Scale, line: &Prepared) -> Line {
         Line {
             text: line.text.clone(),
@@ -179,6 +189,7 @@ mod tests {
         Sample {
             text: text.into(),
             strokes,
+            checked: false,
         }
     }
 
@@ -340,6 +351,7 @@ mod tests {
         let line = |points| Prepared {
             text: Vec::new(),
             points,
+            checked: false,
         };
         let first = line(vec![[1.0, 2.0, 0.0]]);
         let second = line(vec![[3.0, 8.0, 0.0], [5.0, 5.0, 1.0]]);
@@ -357,6 +369,7 @@ mod tests {
         let flat = Prepared {
             text: Vec::new(),
             points: vec![[0.1, 0.0, 0.0]; 3],
+            checked: false,
         };
         for lines in [&[&flat][..], &[]] {
             let normal = Scale::of(lines).normal(&flat);

@@ -76,23 +76,26 @@ impl Weights {
 /// What `one` gives for each line, in order. With a gradient `g`, `one` also
 /// gets one to add its own to. Each thread has a gradient for itself, and
 /// always the same lines, so the same number of threads gives the same sums.
+/// `None` when `one` gives it for a line, as it was stopped; then `g` is as
+/// before.
 pub(crate) fn share_lines<T: Send>(
     lines: &[&Line],
     threads: usize,
     g: Option<&mut Weights>,
-    one: &(impl Fn(&Line, Option<&mut Weights>) -> T + Sync),
-) -> Vec<T> {
+    one: &(impl Fn(&Line, Option<&mut Weights>) -> Option<T> + Sync),
+) -> Option<Vec<T>> {
     let groups = groups(lines, threads);
     let zeros = g.as_ref().map(|g| g.zeros_like());
     let run = |group: usize| {
         let mut own = zeros.clone();
-        let of = |i: &usize| (*i, one(lines[*i], own.as_mut()));
-        let found: Vec<(usize, T)> = groups[group].iter().map(of).collect();
-        (found, own)
+        let of = |i: &usize| Some((*i, one(lines[*i], own.as_mut())?));
+        let found: Vec<(usize, T)> = groups[group].iter().map(of).collect::<Option<_>>()?;
+        Some((found, own))
     };
-    let (found, gradients): (Vec<_>, Vec<_>) = in_parallel(0..groups.len(), groups.len(), &run)
+    let all: Option<Vec<_>> = in_parallel(0..groups.len(), groups.len(), &run)
         .into_iter()
-        .unzip();
+        .collect();
+    let (found, gradients): (Vec<_>, Vec<_>) = all?.into_iter().unzip();
     if let Some(g) = g {
         for own in gradients.iter().flatten() {
             g.add(own);
@@ -100,7 +103,7 @@ pub(crate) fn share_lines<T: Send>(
     }
     let mut found: Vec<(usize, T)> = found.into_iter().flatten().collect();
     found.sort_by_key(|f| f.0);
-    found.into_iter().map(|f| f.1).collect()
+    Some(found.into_iter().map(|f| f.1).collect())
 }
 
 /// The numbers of the lines for each thread, with about as many points for
@@ -157,8 +160,27 @@ mod tests {
         assert_eq!(groups(&lines, 0).len(), 1);
         assert_eq!(groups(&lines, 99).len(), 5);
         assert_eq!(groups(&[], 4), [Vec::<usize>::new()]);
-        let points = |line: &Line, _: Option<&mut Weights>| line.steps.len();
-        assert_eq!(share_lines(&lines, 3, None, &points), [10, 80, 30, 40, 0]);
+        let points = |line: &Line, _: Option<&mut Weights>| Some(line.steps.len());
+        let found = share_lines(&lines, 3, None, &points).unwrap();
+        assert_eq!(found, [10, 80, 30, 40, 0]);
+    }
+
+    #[test]
+    fn a_stopped_line_leaves_the_gradient_as_it_was() {
+        let lines = [10, 80, 30].map(|points| wavy_line(5, points, 1));
+        let lines: Vec<&Line> = lines.iter().collect();
+        let name = "writer.output_layer.bias";
+        let mut g = Weights::of(&tiny(), "writer").zeros_like();
+        let mut go = |stopped: usize| {
+            let one = |line: &Line, g: Option<&mut Weights>| {
+                g.unwrap().get_mut(name).data[0] += 1.0;
+                (line.steps.len() != stopped).then_some(())
+            };
+            let found = share_lines(&lines, 2, Some(&mut g), &one);
+            (found.is_some(), g.get(name).data[0])
+        };
+        assert_eq!(go(30), (false, 0.0));
+        assert_eq!(go(0), (true, 3.0));
     }
 
     #[test]

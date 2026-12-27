@@ -2,16 +2,18 @@
 //! pen step of a line from the steps before, and the gradient for that. The
 //! numbers in brackets are the equations in Graves 2013.
 
-use super::cell::{Cell, Layer, Trace, log_sum};
+use std::sync::atomic::AtomicBool;
+
+use super::cell::{Cell, Layer, Trace, go_on, log_sum};
 use super::sample::Line;
 use super::weights::{Weights, share_lines};
 use crate::net::sigmoid;
 use crate::writer::{look, side_by_side};
 
 /// Beyond these limits writing cannot tell the outputs apart: `tanh` gives a
-/// correlation of 1, and a deviation is less than the numbers of a pen step
-/// can show. Learning would get numbers there that are too large.
-const LARGEST_CORRELATION: f32 = 9.0;
+/// correlation of exactly 1, and a deviation is less than the numbers of a
+/// pen step can show. Learning would get numbers there that are too large.
+const LARGEST_CORRELATION: f32 = 10.0;
 const SMALLEST_DEVIATION: f32 = -16.0;
 
 /// How well the network predicts lines, as sums over all their points.
@@ -24,21 +26,28 @@ pub(crate) struct Loss {
     pub points: usize,
 }
 
-/// The loss of `lines` without a gradient.
-pub(crate) fn loss(w: &Weights, lines: &[&Line], threads: usize) -> Loss {
-    go(w, lines, 0.0, threads, None)
+/// The loss of `lines` without a gradient. `None` when `stop` was set
+/// meanwhile.
+pub(crate) fn loss(
+    w: &Weights,
+    lines: &[&Line],
+    threads: usize,
+    stop: &AtomicBool,
+) -> Option<Loss> {
+    go(w, lines, 0.0, threads, stop, None)
 }
 
 /// The loss of `lines`. Adds to `g` the gradient of
-/// `(pen + lift_weight * lift) / points`.
+/// `(pen + lift_weight * lift) / points`. `None` when `stop` was set meanwhile.
 pub(crate) fn learn_step(
     w: &Weights,
     lines: &[&Line],
     lift_weight: f32,
     threads: usize,
+    stop: &AtomicBool,
     g: &mut Weights,
-) -> Loss {
-    go(w, lines, lift_weight, threads, Some(g))
+) -> Option<Loss> {
+    go(w, lines, lift_weight, threads, stop, Some(g))
 }
 
 fn go(
@@ -46,20 +55,21 @@ fn go(
     lines: &[&Line],
     lift_weight: f32,
     threads: usize,
+    stop: &AtomicBool,
     g: Option<&mut Weights>,
-) -> Loss {
+) -> Option<Loss> {
     let net = Net::new(w);
     let points: usize = lines.iter().map(|line| line.steps.len()).sum();
     // What a point counts in the gradient: its pen step and its lift.
     let share = 1.0 / points.max(1) as f32;
     let shares = [share, share * lift_weight];
-    let one = |line: &Line, g: Option<&mut Weights>| net.line(line, shares, g);
-    let all = share_lines(lines, threads, g, &one);
-    Loss {
+    let one = |line: &Line, g: Option<&mut Weights>| net.line(line, shares, stop, g);
+    let all = share_lines(lines, threads, g, &one)?;
+    Some(Loss {
         pen: all.iter().map(|l| l[0]).sum(),
         lift: all.iter().map(|l| l[1]).sum(),
         points,
-    }
+    })
 }
 
 /// The writing network, ready to learn.
@@ -101,9 +111,16 @@ impl Net {
     }
 
     /// The loss of the pen steps and of the lifts of one line. With `g`, adds
-    /// the gradient, in which they count as much as `shares` says.
-    fn line(&self, line: &Line, shares: [f32; 2], g: Option<&mut Weights>) -> [f64; 2] {
-        let mut passed = self.forward(line);
+    /// the gradient, in which they count as much as `shares` says. `None` when
+    /// `stop` was set meanwhile; then the gradient is not whole.
+    fn line(
+        &self,
+        line: &Line,
+        shares: [f32; 2],
+        stop: &AtomicBool,
+        g: Option<&mut Weights>,
+    ) -> Option<[f64; 2]> {
+        let mut passed = self.forward(line, stop)?;
         let size = passed.out.len() / line.steps.len().max(1);
         let mut d = vec![0.0; if g.is_some() { passed.out.len() } else { 0 }];
         let mut ds = d.chunks_exact_mut(size.max(1));
@@ -114,14 +131,14 @@ impl Net {
             sum[1] += f64::from(found[1]);
         }
         if let Some(g) = g {
-            self.back(line, &mut passed, &d, g);
+            self.back(line, &mut passed, &d, stop, g)?;
         }
-        sum
+        Some(sum)
     }
 
     /// Goes through the line. Each point gets the step before it, the first
     /// one zeros, as in writing.
-    fn forward(&self, line: &Line) -> Passed {
+    fn forward(&self, line: &Line, stop: &AtomicBool) -> Option<Passed> {
         let points = line.steps.len();
         let mut first = self.first.start(points);
         let mut first_input = Vec::with_capacity(points * (3 + self.letters));
@@ -135,6 +152,7 @@ impl Net {
             .take(points)
             .collect();
         for (t, x) in before.iter().enumerate() {
+            go_on(stop)?;
             let from = first_input.len();
             first_input.extend(x.iter().chain(&window));
             self.first.step(t, &first_input[from..], &mut first);
@@ -147,9 +165,9 @@ impl Net {
         // From here on every input is known, so all points go at once.
         let rows = points.max(1);
         let second_input = side_by_side(rows, &[before.as_flattened(), &windows, first.outputs()]);
-        let second = self.second.run(points, &second_input);
+        let second = self.second.run(points, &second_input, stop)?;
         let both = side_by_side(rows, &[first.outputs(), second.outputs()]);
-        Passed {
+        Some(Passed {
             out: self.output.run(points, &both),
             first_input,
             second_input,
@@ -158,12 +176,19 @@ impl Net {
             both,
             window: all_p,
             kappa: all_kappa,
-        }
+        })
     }
 
     /// Goes back through the line and adds the gradient. `d` is for the
     /// outputs.
-    fn back(&self, line: &Line, passed: &mut Passed, d: &[f32], g: &mut Weights) {
+    fn back(
+        &self,
+        line: &Line,
+        passed: &mut Passed,
+        d: &[f32],
+        stop: &AtomicBool,
+        g: &mut Weights,
+    ) -> Option<()> {
         let points = line.steps.len();
         self.output.learn(points, d, &passed.both, g);
         let mut d_both = vec![0.0; passed.both.len()];
@@ -176,7 +201,7 @@ impl Net {
         let (mut d_first, d_second) = (half(0), half(1));
 
         let Passed { second, .. } = passed;
-        self.second.back(&d_second, second);
+        self.second.back(&d_second, second, stop)?;
         self.second.learn(points, second, &passed.second_input, g);
         let mut d_input = vec![0.0; passed.second_input.len()];
         self.second.inputs_back(points, second, &mut d_input);
@@ -188,6 +213,7 @@ impl Net {
         // For the input of the first cell at the point after.
         let mut d_after = vec![0.0; 3 + self.letters];
         for t in (0..points).rev() {
+            go_on(stop)?;
             let d_first = &mut d_first[t * n..][..n];
             let (d_seen, d_h) = d_input[t * wide..][..wide].split_at_mut(3 + self.letters);
             add(d_first, d_h);
@@ -211,6 +237,7 @@ impl Net {
             .learn(points, &d_window, passed.first.outputs(), g);
         self.first
             .learn(points, &passed.first, &passed.first_input, g);
+        Some(())
     }
 }
 
@@ -319,8 +346,24 @@ mod tests {
     use super::*;
     use crate::testing::{real_model, tiny};
     use crate::train::testing::{
-        largest_error, shortest_and_longest, slope, speed, tiny_training, wavy_line,
+        largest_error, shortest_and_longest, slope, slowest_stop, speed, tiny_training, wavy_line,
     };
+
+    static NEVER: AtomicBool = AtomicBool::new(false);
+
+    fn loss(w: &Weights, lines: &[&Line], threads: usize) -> Loss {
+        super::loss(w, lines, threads, &NEVER).unwrap()
+    }
+
+    fn learn_step(
+        w: &Weights,
+        lines: &[&Line],
+        lift_weight: f32,
+        threads: usize,
+        g: &mut Weights,
+    ) -> Loss {
+        super::learn_step(w, lines, lift_weight, threads, &NEVER, g).unwrap()
+    }
 
     #[test]
     fn writer_gradients_match_pytorch() {
@@ -431,6 +474,12 @@ mod tests {
         }
     }
 
+    /// Writing gives the same correlation from the limit on.
+    #[test]
+    fn beyond_the_limit_the_correlation_is_one() {
+        assert_eq!(LARGEST_CORRELATION.tanh(), 1.0);
+    }
+
     #[test]
     fn extreme_mixtures_alone_still_give_numbers() {
         for r in [0.0, 60.0, -100.0, 1000.0] {
@@ -462,7 +511,7 @@ mod tests {
         let m = tiny();
         let line = wavy_line(5, 40, 1);
         let net = Net::new(&Weights::of(&m, "writer"));
-        let found = net.forward(&line).out;
+        let found = net.forward(&line, &NEVER).unwrap().out;
         let writer = crate::writer::Writer::new(&m);
         let mut state = writer.start(1);
         let mut x = [0.0; 3];
@@ -485,6 +534,30 @@ mod tests {
             assert_eq!((found.pen, found.lift, found.points), (0.0, 0.0, 0));
         }
         assert!(g.0.values().flat_map(|t| &t.data).all(|v| *v == 0.0));
+    }
+
+    /// Not only between two lines: one can be long.
+    #[test]
+    fn a_line_can_be_stopped() {
+        let w = Weights::of(&tiny(), "writer");
+        let mut line = wavy_line(5, 40_000, 1);
+        line.text.truncate(2);
+        let (whole, slowest) = slowest_stop(&[&line], |lines, stop| {
+            super::learn_step(&w, lines, 1.0, 1, stop, &mut w.zeros_like()).map(drop)
+        });
+        assert!(slowest < whole / 2, "{slowest:?} of {whole:?}");
+    }
+
+    #[test]
+    #[ignore = "needs the real model, and measures"]
+    fn the_longest_lines_can_be_stopped() {
+        let w = Weights::of(&real_model().0, "writer");
+        let [_, line] = shortest_and_longest();
+        let threads = std::thread::available_parallelism().unwrap().get();
+        let (_, slowest) = slowest_stop(&[&line; 16], |lines, stop| {
+            super::learn_step(&w, lines, 1.0, threads, stop, &mut w.zeros_like()).map(drop)
+        });
+        assert!(slowest.as_secs_f64() < 0.5, "{slowest:?}");
     }
 
     #[test]

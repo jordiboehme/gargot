@@ -277,11 +277,27 @@ impl Model {
         self.header.pass
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "training sets it"))]
+    #[cfg(any(test, feature = "train"))]
     pub(crate) fn with_pass(mut self, pass: f32) -> Model {
         debug_assert!(is_limit(pass), "{pass}");
         self.header.pass = pass;
         self
+    }
+
+    /// The model under a new name, for a hand with this mean and standard
+    /// deviation of a pen step.
+    #[cfg(feature = "train")]
+    pub(crate) fn with_hand(
+        mut self,
+        name: &str,
+        mean: [f32; 2],
+        std: [f32; 2],
+    ) -> Result<Model, ModelError> {
+        self.header.name = name.to_owned();
+        self.header.mean = mean;
+        self.header.std = std;
+        self.header.needed()?;
+        Ok(self)
     }
 
     pub(crate) fn header(&self) -> &Header {

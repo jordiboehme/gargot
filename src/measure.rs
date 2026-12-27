@@ -1,6 +1,6 @@
 //! How large a model writes: marks and drawn signs are sized by it.
 
-use crate::control::Control;
+use crate::control::{Control, Stage};
 use crate::model::Model;
 use crate::phrase::{Piece, write_many};
 use crate::rounds::in_parallel;
@@ -20,6 +20,8 @@ const SMALL: &str = "xnumvw";
 /// stay within a few percent from 30 capitals on; with 18 they are 20 % off.
 const ROUNDS: usize = 4;
 const ENOUGH: usize = 30;
+/// How many words are written at most.
+pub(crate) const MOST_WORDS: usize = ROUNDS * WORDS.len();
 /// How many words are written side by side.
 const TOGETHER: usize = 4;
 
@@ -54,7 +56,15 @@ impl Model {
     /// once for a model made from a Ductus file, and save it afterwards.
     pub fn measured(self, control: &Control) -> Result<(Model, Readable), MeasureError> {
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        control.start(ROUNDS * WORDS.len());
+        self.measure(threads, control.whole(MOST_WORDS))
+    }
+
+    /// The same as a stage of `MOST_WORDS` steps.
+    pub(crate) fn measure(
+        self,
+        threads: usize,
+        stage: Stage,
+    ) -> Result<(Model, Readable), MeasureError> {
         let mut found = Found::default();
         let mut readable = Readable {
             passed: 0,
@@ -64,8 +74,8 @@ impl Model {
             let groups = WORDS.len().div_ceil(TOGETHER);
             let some = |i: usize| {
                 let words = &WORDS[i * TOGETHER..WORDS.len().min((i + 1) * TOGETHER)];
-                let found = measure_words(&self, words, round as u64, control);
-                control.add(words.len());
+                let found = measure_words(&self, words, round as u64, stage.control);
+                stage.add(words.len());
                 found
             };
             let all: Option<Vec<_>> = in_parallel(0..groups, threads, &some).into_iter().collect();
@@ -79,7 +89,7 @@ impl Model {
                 break;
             }
         }
-        control.finish();
+        stage.finish();
         let (cap, x) = heights(found.capitals, found.small).ok_or(MeasureError::Unreadable)?;
         Ok((self.with_heights(cap, x), readable))
     }

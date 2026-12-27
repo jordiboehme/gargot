@@ -4,6 +4,8 @@
 //!
 //! On the way back `d` always means: how much the loss grows with a number.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::weights::Weights;
 use crate::kernel::{Factor, add_outer};
 use crate::net::sigmoid;
@@ -16,6 +18,11 @@ pub(crate) fn log_sum(v: &[f32]) -> f32 {
         return top;
     }
     top + v.iter().map(|v| (v - top).exp()).sum::<f32>().ln()
+}
+
+/// `None` when `stop` was set. Asked at every point, as a line can be long.
+pub(crate) fn go_on(stop: &AtomicBool) -> Option<()> {
+    (!stop.load(Ordering::Relaxed)).then_some(())
 }
 
 /// One matrix of the weights, for the way there and the way back.
@@ -161,14 +168,17 @@ impl Cell {
         }
     }
 
-    /// Goes through a line whose inputs `x` are all known.
-    pub(crate) fn run(&self, points: usize, x: &[f32]) -> Trace {
+    /// Goes through a line whose inputs `x` are all known. `None` when `stop`
+    /// was set meanwhile.
+    pub(crate) fn run(&self, points: usize, x: &[f32], stop: &AtomicBool) -> Option<Trace> {
+        go_on(stop)?;
         let mut trace = self.start(points);
         self.input.there.add_product(points, x, &mut trace.gates);
         for t in 0..points {
+            go_on(stop)?;
             self.remember(t, &mut trace);
         }
-        trace
+        Some(trace)
     }
 
     /// Takes the point `t` with its input `x`.
@@ -206,12 +216,15 @@ impl Cell {
         }
     }
 
-    /// Goes back through the whole line. `dh` is for its outputs.
-    pub(crate) fn back(&self, dh: &[f32], trace: &mut Trace) {
+    /// Goes back through the whole line. `dh` is for its outputs. `None` when
+    /// `stop` was set meanwhile.
+    pub(crate) fn back(&self, dh: &[f32], trace: &mut Trace, stop: &AtomicBool) -> Option<()> {
         let mut carry = self.carry();
         for (t, dh) in dh.chunks_exact(self.size()).enumerate().rev() {
+            go_on(stop)?;
             self.step_back(t, dh, trace, &mut carry);
         }
+        Some(())
     }
 
     /// Takes the point `t` back. `dh` is for its output, without what came

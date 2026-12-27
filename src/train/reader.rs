@@ -1,6 +1,8 @@
 //! The learning step of the network that reads: the CTC loss of lines and its
 //! gradient.
 
+use std::sync::atomic::AtomicBool;
+
 use super::cell::{Cell, Layer, Trace, log_sum};
 use super::sample::Line;
 use super::weights::{Weights, share_lines};
@@ -18,35 +20,55 @@ pub(crate) struct Loss {
     pub lines: usize,
 }
 
-/// The loss of `lines` without a gradient.
-pub(crate) fn loss(w: &Weights, lines: &[&Line], threads: usize) -> Loss {
-    go(w, lines, threads, None)
+/// The loss of `lines` without a gradient. `None` when `stop` was set
+/// meanwhile.
+pub(crate) fn loss(
+    w: &Weights,
+    lines: &[&Line],
+    threads: usize,
+    stop: &AtomicBool,
+) -> Option<Loss> {
+    go(w, lines, threads, stop, None)
 }
 
-/// The loss of `lines`. Adds the gradient of its mean to `g`.
-pub(crate) fn learn_step(w: &Weights, lines: &[&Line], threads: usize, g: &mut Weights) -> Loss {
-    go(w, lines, threads, Some(g))
+/// The loss of `lines`. Adds the gradient of its mean to `g`. `None` when
+/// `stop` was set meanwhile.
+pub(crate) fn learn_step(
+    w: &Weights,
+    lines: &[&Line],
+    threads: usize,
+    stop: &AtomicBool,
+    g: &mut Weights,
+) -> Option<Loss> {
+    go(w, lines, threads, stop, Some(g))
 }
 
-fn go(w: &Weights, lines: &[&Line], threads: usize, g: Option<&mut Weights>) -> Loss {
+fn go(
+    w: &Weights,
+    lines: &[&Line],
+    threads: usize,
+    stop: &AtomicBool,
+    g: Option<&mut Weights>,
+) -> Option<Loss> {
     let net = Net::new(w);
     let one = |line: &Line, g: Option<&mut Weights>| {
         // How much the loss of this line counts.
         let share = 1.0 / (lines.len() * line.text.len().max(1)) as f64;
-        Some(share * net.line(line, share as f32, g)?)
+        let found = net.line(line, share as f32, stop, g)?;
+        Some(found.map(|loss| share * loss))
     };
-    let counted: Vec<f64> = share_lines(lines, threads, g, &one)
+    let counted: Vec<f64> = share_lines(lines, threads, g, &one)?
         .into_iter()
         .flatten()
         .collect();
-    Loss {
+    Some(Loss {
         mean: if counted.is_empty() {
             f64::INFINITY
         } else {
             counted.iter().sum()
         },
         lines: counted.len(),
-    }
+    })
 }
 
 /// The reading network, ready to learn.
@@ -84,22 +106,31 @@ impl Net {
         }
     }
 
-    /// The CTC loss of one line, not divided by its letters. `None` when it
-    /// is not finite. With `g`, adds the gradient times `share`.
-    fn line(&self, line: &Line, share: f32, g: Option<&mut Weights>) -> Option<f64> {
-        let (mut layers, values, log_probs) = self.forward(line);
-        let found = ctc(&log_probs, self.classes, &line.text)?;
+    /// The CTC loss of one line, not divided by its letters, `Some(None)` when
+    /// it is not finite. With `g`, adds the gradient times `share`. `None`
+    /// when `stop` was set meanwhile; then the gradient is not whole.
+    fn line(
+        &self,
+        line: &Line,
+        share: f32,
+        stop: &AtomicBool,
+        g: Option<&mut Weights>,
+    ) -> Option<Option<f64>> {
+        let (mut layers, values, log_probs) = self.forward(line, stop)?;
+        let Some(found) = ctc(&log_probs, self.classes, &line.text) else {
+            return Some(None);
+        };
         if let Some(g) = g {
             let pairs = log_probs.iter().zip(&found.shares);
             let d: Vec<f32> = pairs.map(|(p, own)| share * (p.exp() - own)).collect();
-            self.back(line.steps.len(), &mut layers, &values, &d, g);
+            self.back(line.steps.len(), &mut layers, &values, &d, stop, g)?;
         }
-        Some(found.loss)
+        Some(Some(found.loss))
     }
 
     /// What each layer did, the outputs of the last one, and the log
     /// probabilities of the classes for each point.
-    fn forward(&self, line: &Line) -> (Vec<Passed>, Vec<f32>, Vec<f32>) {
+    fn forward(&self, line: &Line, stop: &AtomicBool) -> Option<(Vec<Passed>, Vec<f32>, Vec<f32>)> {
         let points = line.steps.len();
         let mut values = without_size(&line.steps);
         let mut wide = 3;
@@ -107,7 +138,8 @@ impl Net {
         for cells in &self.layers {
             let turned = backwards(&values, wide);
             let inputs = [values, turned];
-            let traces = [0, 1].map(|side: usize| cells[side].run(points, &inputs[side]));
+            let run = |side: usize| cells[side].run(points, &inputs[side], stop);
+            let traces = [run(0)?, run(1)?];
             let n = cells[0].size();
             let turned = backwards(traces[1].outputs(), n);
             let rows = traces[0].outputs().chunks_exact(n);
@@ -124,7 +156,7 @@ impl Net {
             .chunks_exact(self.classes)
             .flat_map(|v| log_softmax(v.to_vec()))
             .collect();
-        (layers, values, log_probs)
+        Some((layers, values, log_probs))
     }
 
     /// Goes back through all layers and adds the gradient. `d` is for the
@@ -135,8 +167,9 @@ impl Net {
         layers: &mut [Passed],
         values: &[f32],
         d: &[f32],
+        stop: &AtomicBool,
         g: &mut Weights,
-    ) {
+    ) -> Option<()> {
         self.last.learn(points, d, values, g);
         let mut d_values = vec![0.0; values.len()];
         self.last.back(points, d, &mut d_values);
@@ -150,7 +183,7 @@ impl Net {
                     dh = backwards(&dh, n);
                 }
                 let trace = &mut passed.traces[side];
-                cell.back(&dh, trace);
+                cell.back(&dh, trace, stop)?;
                 cell.learn(points, trace, &passed.inputs[side], g);
                 if layer == 0 {
                     continue;
@@ -166,6 +199,7 @@ impl Net {
             }
             d_values = below;
         }
+        Some(())
     }
 }
 
@@ -255,9 +289,19 @@ mod tests {
     use super::*;
     use crate::testing::{real_model, tiny};
     use crate::train::testing::{
-        largest_error, shortest_and_longest, slope, speed, tiny_training, wavy_line,
+        largest_error, shortest_and_longest, slope, slowest_stop, speed, tiny_training, wavy_line,
     };
     use crate::writer::{Ink, InkPoint};
+
+    static NEVER: AtomicBool = AtomicBool::new(false);
+
+    fn loss(w: &Weights, lines: &[&Line], threads: usize) -> Loss {
+        super::loss(w, lines, threads, &NEVER).unwrap()
+    }
+
+    fn learn_step(w: &Weights, lines: &[&Line], threads: usize, g: &mut Weights) -> Loss {
+        super::learn_step(w, lines, threads, &NEVER, g).unwrap()
+    }
 
     fn numbers(g: &Weights) -> Vec<f32> {
         g.0.values().flat_map(|t| &t.data).copied().collect()
@@ -433,6 +477,30 @@ mod tests {
                 "{shares:?}"
             );
         }
+    }
+
+    /// Not only between two lines: one can be long.
+    #[test]
+    fn a_line_can_be_stopped() {
+        let w = Weights::of(&tiny(), "reader");
+        let mut line = wavy_line(5, 40_000, 1);
+        line.text.truncate(2);
+        let (whole, slowest) = slowest_stop(&[&line], |lines, stop| {
+            super::learn_step(&w, lines, 1, stop, &mut w.zeros_like()).map(drop)
+        });
+        assert!(slowest < whole / 2, "{slowest:?} of {whole:?}");
+    }
+
+    #[test]
+    #[ignore = "needs the real model, and measures"]
+    fn the_longest_lines_can_be_stopped() {
+        let w = Weights::of(&real_model().0, "reader");
+        let [_, line] = shortest_and_longest();
+        let threads = std::thread::available_parallelism().unwrap().get();
+        let (_, slowest) = slowest_stop(&[&line; 16], |lines, stop| {
+            super::learn_step(&w, lines, threads, stop, &mut w.zeros_like()).map(drop)
+        });
+        assert!(slowest.as_secs_f64() < 0.5, "{slowest:?}");
     }
 
     #[test]

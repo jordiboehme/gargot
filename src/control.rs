@@ -50,6 +50,49 @@ impl Control {
     pub(crate) fn finish(&self) {
         self.add(self.of.load(Ordering::Relaxed));
     }
+
+    /// The whole work as one stage. Called once, in place of `start`.
+    pub(crate) fn whole(&self, steps: usize) -> Stage<'_> {
+        self.start(steps);
+        Stage {
+            control: self,
+            each: 1,
+            end: steps.max(1),
+        }
+    }
+
+    /// The next stage of a longer work: its `steps` fill the `share` of what
+    /// is still open, from 0.0 to 1.0. The stage before must be finished.
+    #[cfg(feature = "train")]
+    pub(crate) fn stage(&self, steps: usize, share: f64) -> Stage<'_> {
+        let done = self.done.load(Ordering::Relaxed);
+        let open = self.of.load(Ordering::Relaxed).saturating_sub(done);
+        let own = (open as f64 * share) as usize;
+        Stage {
+            control: self,
+            each: own / steps.max(1),
+            end: done + own.min(open),
+        }
+    }
+}
+
+/// A part of the work, with its own steps.
+pub(crate) struct Stage<'a> {
+    pub control: &'a Control,
+    /// How much of the progress one step is.
+    each: usize,
+    end: usize,
+}
+
+impl Stage<'_> {
+    pub(crate) fn add(&self, steps: usize) {
+        self.control.add(steps * self.each);
+    }
+
+    /// Whatever is left of this stage is not needed.
+    pub(crate) fn finish(self) {
+        self.control.done.fetch_max(self.end, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -74,6 +117,27 @@ mod tests {
         assert!(!c.is_cancelled());
         c.cancel();
         assert!(c.is_cancelled());
+    }
+
+    #[test]
+    #[cfg(feature = "train")]
+    fn stages_share_the_progress() {
+        let c = Control::new();
+        c.start(1000);
+        let first = c.stage(4, 0.5);
+        first.add(1);
+        assert_eq!(c.progress(), 0.125);
+        // The other steps are not needed.
+        first.finish();
+        assert_eq!(c.progress(), 0.5);
+        // Of the other half.
+        let second = c.stage(3, 0.2);
+        second.add(3);
+        assert!((0.59..=0.6).contains(&c.progress()));
+        second.finish();
+        assert_eq!(c.progress(), 0.6);
+        c.stage(0, 1.0).finish();
+        assert_eq!(c.progress(), 1.0);
     }
 
     #[test]

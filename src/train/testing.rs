@@ -2,7 +2,8 @@
 //! PyTorch computes, made-up lines and a measurement.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -115,6 +116,31 @@ pub(crate) fn wavy_line(letters: usize, points: usize, seed: u64) -> Line {
             .collect(),
         steps: (0..points).map(step).collect(),
     }
+}
+
+/// How long `learn` takes for `lines`, and the longest it still goes on after
+/// it was stopped, at any time in between.
+pub(crate) fn slowest_stop(
+    lines: &[&Line],
+    learn: impl Fn(&[&Line], &AtomicBool) -> Option<()> + Sync,
+) -> (Duration, Duration) {
+    let start = Instant::now();
+    learn(lines, &AtomicBool::new(false)).unwrap();
+    let whole = start.elapsed();
+    let stopped = |tenths: u32| {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let learning = s.spawn(|| (learn(lines, &stop), Instant::now()));
+            std::thread::sleep(whole * tenths / 10);
+            stop.store(true, Ordering::Relaxed);
+            let stopped = Instant::now();
+            let (_, ended) = learning.join().unwrap();
+            ended.saturating_duration_since(stopped)
+        })
+    };
+    let slowest = (0..10).map(stopped).max().unwrap();
+    println!("{whole:?} for all, ended at most {slowest:?} after the stop");
+    (whole, slowest)
 }
 
 /// Prints how long `learn` takes for a point of 16 lines of 800 points, the
