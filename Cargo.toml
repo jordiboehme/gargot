@@ -10,7 +10,7 @@ documentation = "https://docs.rs/gargot"
 readme = "README.md"
 keywords = ["handwriting", "plotter", "neural-network", "strokes", "svg"]
 categories = ["graphics", "text-processing"]
-include = ["/src/**", "/examples/write.rs", "/README.md", "/LICENSE"]
+include = ["/src/**", "/examples/write.rs", "/examples/learn.rs", "/README.md", "/LICENSE"]
 
 [features]
 # What the example `sheet` needs to look inside. Not part of the API: it can
@@ -32,6 +32,12 @@ zip = { version = "9.6", default-features = false, features = ["deflate-flate2-z
 [[example]]
 name = "sheet"
 required-features = ["tools"]
+
+[[example]]
+name = "learn"
+required-features = ["train"]
+# It has tests of its own.
+test = true
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
