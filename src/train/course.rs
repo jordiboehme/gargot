@@ -2,11 +2,13 @@
 
 use super::TrainError;
 use super::adam::Adam;
-use super::learn::{Lines, Run, Step, mixed};
+use super::learn::{Lines, Run, Step, WORDS_OF_A_LINE, mixed};
 use super::reader;
 use super::sample::Line;
 use super::weights::Weights;
 use super::writer::{self, Reward};
+use crate::control::Stage;
+use crate::measure::{MOST_WORDS, Readable};
 use crate::model::Model;
 use crate::net::Rng;
 
@@ -25,6 +27,14 @@ const LAST_RATE: f64 = 0.1;
 /// weights write much better or worse from one round to the next, though the
 /// loss hardly changes. Their average is steady.
 const AVERAGE_ROUNDS: usize = 6;
+
+/// Enough can be read after a round of the writer when it is at least one of so
+/// many words: half of them. The longer it learns, the closer it comes to the
+/// hand and the less can be read, so the best one is near this point.
+const READABLE_ONE_OF: usize = 2;
+/// It ends after so many rounds in a row in which less can be read. One alone
+/// can be bad luck.
+const LOW_ROUNDS: usize = 2;
 
 /// How a network learns.
 pub(crate) struct Course {
@@ -83,6 +93,17 @@ pub(crate) struct Loss {
     pub(crate) plain: f64,
 }
 
+impl Loss {
+    /// A loss that is not finite is the highest one.
+    fn or_infinite(self) -> Loss {
+        let finite = |v: f64| if v.is_finite() { v } else { f64::INFINITY };
+        Loss {
+            whole: finite(self.whole),
+            plain: finite(self.plain),
+        }
+    }
+}
+
 impl Network<'_> {
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -96,6 +117,14 @@ impl Network<'_> {
         match self {
             Network::Reader => READER,
             Network::Writer(_) => WRITER,
+        }
+    }
+
+    /// How many words it writes after each round.
+    fn words(self) -> usize {
+        match self {
+            Network::Reader => 0,
+            Network::Writer(_) => MOST_WORDS,
         }
     }
 
@@ -152,6 +181,25 @@ impl Network<'_> {
         };
         loss.ok_or(TrainError::Cancelled)
     }
+
+    /// How many words `m` can write with these weights so that they can be
+    /// read, each a step of `stage`. `None` for the network that reads.
+    fn readable(
+        self,
+        w: &Weights,
+        m: &Model,
+        threads: usize,
+        stage: &Stage,
+    ) -> Result<Option<Readable>, TrainError> {
+        // A model with weights that are not finite writes nothing.
+        let m = match self {
+            Network::Reader => return Ok(None),
+            Network::Writer(_) => w.put_into(m).ok(),
+        };
+        let count = |m: Model| m.count_readable(threads, stage);
+        let found = m.map(|m| count(m).ok_or(TrainError::Cancelled));
+        found.transpose()
+    }
 }
 
 /// Teaches a network of `m` the `lines`.
@@ -173,7 +221,9 @@ fn go_through(
 ) -> Result<Kept<Weights>, TrainError> {
     let (of, mix) = network.plan();
     let held: Vec<&Line> = lines.held.iter().collect();
+    // The steps are as long as a word.
     let count = course.rounds * lines.learn.len() + (course.rounds + 1) * held.len();
+    let count = WORDS_OF_A_LINE * count + course.rounds * network.words();
     let stage = run.stage(of, count);
     let start = Weights::of(m, network.name());
     let mut adam = Adam::new(&start);
@@ -187,7 +237,7 @@ fn go_through(
 
     let loss = |w: &Weights| {
         let found = network.loss(w, &held, run)?;
-        stage.add(held.len());
+        stage.add(WORDS_OF_A_LINE * held.len());
         Ok(found)
     };
     let round = |round: usize| {
@@ -200,11 +250,16 @@ fn go_through(
             if adam.step(&mut now, &g, rate, course.limit) {
                 average.follow(&now, share);
             }
-            stage.add(batch.len());
+            stage.add(WORDS_OF_A_LINE * batch.len());
         }
-        Ok(average.clone())
+        let found = Judged {
+            loss: loss(&average)?,
+            readable: network.readable(&average, m, run.threads, &stage)?,
+        };
+        Ok((average.clone(), found))
     };
-    let kept = keep_best(course, start, loss, round)?;
+    let before = loss(&start)?;
+    let kept = keep_best(course, start, before, round)?;
     stage.finish();
     Ok(kept)
 }
@@ -245,23 +300,36 @@ impl<W> Kept<W> {
     }
 }
 
-/// Goes through the rounds of a course, each of which gives weights, and keeps
-/// those with the lowest whole `loss`, which can be those of the `start`. A
-/// loss that is not finite never wins.
+/// What a round is judged by.
+#[derive(Debug, Clone, Copy)]
+struct Judged {
+    loss: Loss,
+    /// How many of its words can be read, for the network that writes.
+    readable: Option<Readable>,
+}
+
+impl Judged {
+    /// Whether enough can be read. Never so when the loss is not finite.
+    fn is_readable(&self) -> bool {
+        let enough = |r: Readable| r.passed * READABLE_ONE_OF >= r.tries;
+        self.loss.whole.is_finite() && self.readable.is_some_and(enough)
+    }
+}
+
+/// Goes through the rounds of a course, each of which gives weights and how
+/// they are judged, and keeps the best ones. A round in which enough words can
+/// be read is better than any without, then the lowest whole loss decides.
+/// Only without enough words the weights of the `start` can be the best.
+///
+/// It ends when no round gets better, or when once enough could be read and
+/// then too little in `LOW_ROUNDS` rounds in a row.
 fn keep_best<W>(
     course: &Course,
     start: W,
-    loss: impl Fn(&W) -> Result<Loss, TrainError>,
-    mut round: impl FnMut(usize) -> Result<W, TrainError>,
+    before: Loss,
+    mut round: impl FnMut(usize) -> Result<(W, Judged), TrainError>,
 ) -> Result<Kept<W>, TrainError> {
-    let finite = |v: f64| if v.is_finite() { v } else { f64::INFINITY };
-    let loss = |w: &W| {
-        loss(w).map(|found| Loss {
-            whole: finite(found.whole),
-            plain: finite(found.plain),
-        })
-    };
-    let before = loss(&start)?;
+    let before = before.or_infinite();
     let mut kept = Kept {
         weights: start,
         before,
@@ -269,13 +337,28 @@ fn keep_best<W>(
         rounds: 0,
     };
     let mut best = 0;
-    while kept.rounds < course.rounds && kept.rounds < best + course.patience {
-        let weights = round(kept.rounds)?;
+    // Whether enough can be read in the kept round, and how many of the last
+    // rounds in a row had too little.
+    let mut kept_readable = false;
+    let mut low = 0;
+    while kept.rounds < course.rounds
+        && kept.rounds < best + course.patience
+        && !(kept_readable && low >= LOW_ROUNDS)
+    {
+        let (weights, found) = round(kept.rounds)?;
         kept.rounds += 1;
-        let found = loss(&weights)?;
-        if found.whole < kept.after.whole {
+        let loss = found.loss.or_infinite();
+        let readable = found.is_readable();
+        low = if readable { 0 } else { low + 1 };
+        let better = if readable == kept_readable {
+            loss.whole < kept.after.whole
+        } else {
+            readable
+        };
+        if better {
             best = kept.rounds;
-            kept.after = found;
+            kept_readable = readable;
+            kept.after = loss;
             kept.weights = weights;
         }
     }
@@ -286,7 +369,7 @@ fn keep_best<W>(
 mod tests {
     use super::*;
     use crate::control::Control;
-    use crate::testing::tiny;
+    use crate::testing::{tiny, tiny_with};
     use crate::train::LearnOptions;
     use crate::train::testing::wavy_line;
 
@@ -448,9 +531,142 @@ mod tests {
     }
 
     fn rounds_of(losses: &[Loss]) -> Kept<usize> {
-        let loss = |round: &usize| Ok(losses[*round]);
-        let next = |round: usize| Ok(round + 1);
-        keep_best(&WRITER, 0, loss, next).unwrap()
+        judged(&WRITER, losses, |_| None)
+    }
+
+    fn judged(
+        course: &Course,
+        losses: &[Loss],
+        readable: impl Fn(usize) -> Option<Readable>,
+    ) -> Kept<usize> {
+        let next = |round: usize| {
+            let round = round + 1;
+            let found = Judged {
+                loss: losses[round],
+                readable: readable(round),
+            };
+            Ok((round, found))
+        };
+        keep_best(course, 0, losses[0], next).unwrap()
+    }
+
+    /// The same with how many of 160 words can be read after each round. The
+    /// loss at the start is 9. Gives the number of rounds and the one kept.
+    fn with_words(rounds: &[(f64, usize)]) -> (usize, usize) {
+        let losses = rounds.iter().map(|r| plain(r.0));
+        let losses: Vec<Loss> = [plain(9.0)].into_iter().chain(losses).collect();
+        let readable = |round: usize| {
+            Some(Readable {
+                passed: rounds[round - 1].1,
+                tries: 160,
+            })
+        };
+        let kept = judged(&WRITER, &losses, readable);
+        assert_eq!(kept.after, losses[kept.weights]);
+        (kept.rounds, kept.weights)
+    }
+
+    #[test]
+    fn a_better_round_wins_only_while_half_can_be_read() {
+        // Exactly half is enough.
+        let rounds = [(5.0, 100), (4.0, 80), (3.0, 79), (4.5, 90), (4.5, 90)];
+        assert_eq!(with_words(&rounds), (5, 2));
+    }
+
+    #[test]
+    fn one_round_with_few_words_does_not_end_it() {
+        let rounds = [
+            (7.0, 90),
+            (6.0, 60),
+            (5.0, 90),
+            (4.0, 60),
+            (3.0, 90),
+            (2.0, 60),
+            (1.0, 60),
+            (0.0, 160),
+        ];
+        assert_eq!(with_words(&rounds), (7, 5));
+    }
+
+    #[test]
+    fn two_rounds_in_a_row_with_few_words_end_it() {
+        let rounds = [(7.0, 90), (6.0, 79), (5.0, 0), (4.0, 160)];
+        assert_eq!(with_words(&rounds), (3, 1));
+    }
+
+    #[test]
+    fn rounds_with_few_words_before_the_first_with_half_do_not_end_it() {
+        // The first one with half wins with a higher loss, too.
+        let rounds = [
+            (5.0, 0),
+            (4.0, 10),
+            (3.0, 20),
+            (3.5, 80),
+            (2.0, 70),
+            (3.4, 85),
+            (2.0, 70),
+            (2.0, 70),
+        ];
+        assert_eq!(with_words(&rounds), (8, 6));
+    }
+
+    #[test]
+    fn without_a_round_with_half_the_lowest_loss_wins() {
+        let rounds = [
+            (5.0, 79),
+            (4.0, 0),
+            (3.0, 10),
+            (4.0, 70),
+            (4.0, 70),
+            (4.0, 70),
+        ];
+        assert_eq!(with_words(&rounds), (6, 3));
+    }
+
+    #[test]
+    fn words_that_can_be_read_are_no_gain_without_a_lower_loss() {
+        let losses = [9.0, 8.0, 9.5, 9.6, 9.7, 9.8].map(plain);
+        let readable = |round: usize| {
+            Some(Readable {
+                passed: if round == 1 { 10 } else { 160 },
+                tries: 160,
+            })
+        };
+        let kept = judged(&WRITER, &losses, readable);
+        assert_eq!((kept.rounds, kept.weights), (5, 2));
+        assert!(kept.check_gain().is_err_and(|e| e == TrainError::NoGain));
+    }
+
+    #[test]
+    fn a_round_without_a_loss_never_wins_with_its_words() {
+        let bad = f64::NAN;
+        let rounds = [(bad, 160), (5.0, 10), (bad, 160), (bad, 160), (bad, 160)];
+        assert_eq!(with_words(&rounds), (5, 2));
+    }
+
+    /// The tiny model can write one of the words, "mix", once in each round
+    /// of words.
+    #[test]
+    fn only_the_writer_is_judged_by_words() {
+        let control = Control::new();
+        let run = Run::new(&LearnOptions::default(), &control, 50);
+        let count = |network: Network, limit| {
+            let m = tiny_with(" mix.", limit);
+            let w = Weights::of(&m, network.name());
+            let stage = run.stage(Step::Writer, MOST_WORDS);
+            let found = network.readable(&w, &m, 2, &stage).unwrap();
+            found.map(|found| (found.passed, found.tries))
+        };
+        assert_eq!(count(WRITER_ALONE, f32::MAX), Some((4, 160)));
+        assert_eq!(count(WRITER_ALONE, 0.0), Some((0, 160)));
+        assert_eq!(count(Network::Reader, f32::MAX), None);
+
+        // It is about these weights and not those of the model.
+        let m = tiny_with(" mix.", f32::MAX);
+        let mut w = Weights::of(&m, "writer");
+        w.get_mut("writer.output_layer.bias").data[0] = f32::NAN;
+        let stage = run.stage(Step::Writer, MOST_WORDS);
+        assert_eq!(WRITER_ALONE.readable(&w, &m, 2, &stage).unwrap(), None);
     }
 
     #[test]
@@ -495,9 +711,8 @@ mod tests {
         let losses: Vec<f64> = (0..40).map(|i| -f64::from(i)).collect();
         assert_eq!(rounds(&losses).rounds, 30);
         // The reader goes through all its rounds.
-        let loss = |round: &usize| Ok(plain(*round as f64));
-        let next = |round: usize| Ok(round + 1);
-        assert_eq!(keep_best(&READER, 0, loss, next).unwrap().rounds, 6);
+        let losses: Vec<Loss> = (0..40).map(|i| plain(f64::from(i))).collect();
+        assert_eq!(judged(&READER, &losses, |_| None).rounds, 6);
     }
 
     #[test]

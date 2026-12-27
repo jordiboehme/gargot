@@ -24,7 +24,8 @@ const HELD_BACK: usize = 10;
 /// How much it counts for the network that writes whether its writing can be
 /// read. With 0 it learns only to move the pen as the person does. The time
 /// estimates, see `JUDGE_TIME`, assume that it is not 0.
-const READING_WEIGHT: f32 = 3.0;
+const READING_WEIGHT: f32 = 1.0;
+
 /// How learning goes on. [`LearnOptions::default`] is a good start.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LearnOptions {
@@ -85,7 +86,8 @@ pub struct Report {
     /// The same for the new model. It can be higher than `before` when the
     /// model got better at writing readable instead.
     pub after: f64,
-    /// How many of its test words can be read.
+    /// How many of its test words can be read. These are other tries than those
+    /// that chose the round, so it can be a little less than half.
     pub readable: Readable,
 }
 
@@ -93,6 +95,13 @@ impl Model {
     /// Learns to write as in the `samples`, starting from this model, which
     /// stays as it is. The new one is called `name`. All samples must have
     /// the same unit.
+    ///
+    /// The longer it learns, the closer the writing comes to the hand and the
+    /// less of it can be read. So after every round the new model writes 160
+    /// test words. It keeps the round that comes closest to the hand while at
+    /// least half of the words can be read. The learning ends after two rounds
+    /// in a row with less than half, or when it does not get better. When no
+    /// round has half of the words, the closest one is kept.
     ///
     /// It takes minutes and uses many cores; `control` tells another thread
     /// how far it is, and stops it.
@@ -131,8 +140,8 @@ fn learn_with(
     lines.add(on_scale(&scale, &good), run.seed_for(HOLD_BACK));
     let m = learn_to_read(base, name, &scale, &lines, &run)?;
     let left_out = judge_again(&m, &unsure, &scale, look, &mut lines, &mut run)?;
-    let (m, writer) = learn_to_write(&m, &lines, READING_WEIGHT, &run)?;
     let m = set_limit(m, &lines.held, &run)?;
+    let (m, writer) = learn_to_write(&m, &lines, READING_WEIGHT, &run)?;
     let (model, readable) = measure(m, &run)?;
     control.finish();
 
@@ -241,22 +250,8 @@ fn judge_again(
     Ok(left_out)
 }
 
-/// Step 4: the model whose writer has learned the hand, and how that went. The
-/// reader of `m` says how well its writing can be read, which counts as much as
-/// `reading` says.
-fn learn_to_write(
-    m: &Model,
-    lines: &Lines,
-    reading: f32,
-    run: &Run,
-) -> Result<(Model, Kept<Weights>), TrainError> {
-    let reward = Reward::new(m, reading);
-    let learned = train(Network::Writer(reward.as_ref()), m, lines, run)?.check_gain()?;
-    let m = learned.weights.put_into(m);
-    Ok((m.map_err(|_| TrainError::Damaged)?, learned))
-}
-
-/// Step 5: a try can be read when it reads as well as this person's own lines.
+/// Step 4: a try can be read when it reads as well as this person's own lines.
+/// Only the reader says so, so it is known before the writer learns.
 fn set_limit(m: Model, held: &[Line], run: &Run) -> Result<Model, TrainError> {
     let w = Weights::of(&m, Network::Reader.name());
     let stage = run.stage(Step::Limit, held.len());
@@ -270,6 +265,21 @@ fn set_limit(m: Model, held: &[Line], run: &Run) -> Result<Model, TrainError> {
     let limit = limit(scores.ok_or(TrainError::Cancelled)?);
     stage.finish();
     Ok(m.with_pass(limit))
+}
+
+/// Step 5: the model whose writer has learned the hand, and how that went. The
+/// reader of `m` says how well its writing can be read, which counts as much as
+/// `reading` says, and the limit of `m` which words can be read.
+fn learn_to_write(
+    m: &Model,
+    lines: &Lines,
+    reading: f32,
+    run: &Run,
+) -> Result<(Model, Kept<Weights>), TrainError> {
+    let reward = Reward::new(m, reading);
+    let learned = train(Network::Writer(reward.as_ref()), m, lines, run)?.check_gain()?;
+    let m = learned.weights.put_into(m);
+    Ok((m.map_err(|_| TrainError::Damaged)?, learned))
 }
 
 /// Step 6: the heights of the letters, and how many words can be read.
@@ -308,8 +318,8 @@ pub(crate) enum Step {
     Judge,
     Reader,
     JudgeAgain,
-    Writer,
     Limit,
+    Writer,
     Measure,
 }
 
@@ -318,8 +328,8 @@ impl Step {
         Step::Judge,
         Step::Reader,
         Step::JudgeAgain,
-        Step::Writer,
         Step::Limit,
+        Step::Writer,
         Step::Measure,
     ];
 }
@@ -353,8 +363,8 @@ impl<'a> Run<'a> {
             Step::Judge => JUDGE_TIME * all,
             Step::Reader => READER_TIME * READER.rounds as f64 * used,
             Step::JudgeAgain => JUDGE_TIME * (all - used),
-            Step::Writer => WRITER.rounds as f64 * used,
             Step::Limit => LIMIT_TIME * used / HELD_BACK as f64,
+            Step::Writer => WRITER.rounds as f64 * (used + WORD_TIME * MOST_WORDS as f64),
             Step::Measure => WORD_TIME * MOST_WORDS as f64,
         }
     }
@@ -369,14 +379,19 @@ impl<'a> Run<'a> {
 
 /// How long it takes to judge a line, to learn to read it once, to find its
 /// score for the limit and to write a word. Measured with the Ductus model
-/// and 120 lines: the writer learned from a line in 130 ms, with the reward
-/// for readable writing. The average of its weights takes no time worth
-/// counting, but gets better so evenly that all rounds were needed in the test
+/// and 120 lines: the writer learned from a line in about 150 ms, with the
+/// reward for readable writing, and the 160 words after a round took nearly as
+/// long as the round. The average of the weights takes no time worth counting,
+/// but gets better so evenly that nearly all rounds were needed in the test
 /// `it_learns_another_hand`.
 const JUDGE_TIME: f64 = 0.4;
 const READER_TIME: f64 = 0.4;
 const LIMIT_TIME: f64 = 0.2;
-const WORD_TIME: f64 = 0.25;
+const WORD_TIME: f64 = 1.0 / WORDS_OF_A_LINE as f64;
+
+/// So many words are written in the time in which the writer learns from a
+/// line once.
+pub(super) const WORDS_OF_A_LINE: usize = 2;
 
 /// The lines to learn from, and those that are only looked at to see whether
 /// the learning helps. They are the same for both networks.
@@ -1066,22 +1081,20 @@ mod tests {
         assert!(passed * 10 >= tries * 3, "{passed} of {tries}");
     }
 
-    /// Learns, cancels after this time and says how long it took to end.
-    fn cancelled_after(m: &Model, samples: &[Sample], time: Duration) -> Duration {
+    /// Cancels the `work` after so many seconds and says how long it took to
+    /// end. The work says whether it was cancelled.
+    fn cancelled_after(seconds: f64, work: impl FnOnce(&Control) -> bool + Send) -> Duration {
         let control = Control::new();
-        let (found, ended, cancelled) = std::thread::scope(|s| {
-            let learning = s.spawn(|| {
-                let found = m.learn("mine", samples, &LearnOptions::default(), &control);
-                (found, Instant::now())
-            });
-            std::thread::sleep(time);
-            assert!(!learning.is_finished(), "that was too fast to cancel");
+        let (stopped, ended, cancelled) = std::thread::scope(|s| {
+            let work = s.spawn(|| (work(&control), Instant::now()));
+            std::thread::sleep(Duration::from_secs_f64(seconds));
+            assert!(!work.is_finished(), "that was too fast to cancel");
             let cancelled = Instant::now();
             control.cancel();
-            let (found, ended) = learning.join().unwrap();
-            (found, ended, cancelled)
+            let (stopped, ended) = work.join().unwrap();
+            (stopped, ended, cancelled)
         });
-        assert_eq!(found.err(), Some(TrainError::Cancelled));
+        assert!(stopped);
         let took = ended - cancelled;
         assert!(took < Duration::from_secs(1), "{took:?}");
         took
@@ -1097,8 +1110,19 @@ mod tests {
         samples.splice(..0, long_lines(&samples));
         samples.iter_mut().for_each(|s| s.checked = true);
         for seconds in [0.05, 1.0, 2.0, 3.0, 5.0, 12.0, 20.0, 40.0] {
-            let took = cancelled_after(&m, &samples, Duration::from_secs_f64(seconds));
+            let took = cancelled_after(seconds, |control| {
+                let found = m.learn("mine", &samples, &LearnOptions::default(), control);
+                found.err() == Some(TrainError::Cancelled)
+            });
             println!("cancelled after {seconds} s, ended {took:?} later");
+        }
+        // While the words of a round are written.
+        for seconds in [0.05, 0.5, 1.0, 2.0] {
+            let took = cancelled_after(seconds, |control| {
+                let stage = control.whole(MOST_WORDS);
+                m.count_readable(10, &stage).is_none()
+            });
+            println!("words cancelled after {seconds} s, ended {took:?} later");
         }
     }
 }

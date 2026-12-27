@@ -1,5 +1,7 @@
 //! How large a model writes: marks and drawn signs are sized by it.
 
+use std::ops::Range;
+
 use crate::control::{Control, Stage};
 use crate::model::Model;
 use crate::net::Rng;
@@ -21,6 +23,11 @@ const SMALL: &str = "xnumvw";
 /// stay within a few percent from 30 capitals on; with 18 they are 20 % off.
 const ROUNDS: usize = 4;
 const ENOUGH: usize = 30;
+/// Learning writes the words in rounds of its own, so with other seeds. It
+/// keeps the weights whose words can be read, and with the same seeds the
+/// number at the end would only be about those it has chosen.
+#[cfg(feature = "train")]
+const ROUNDS_OF_LEARNING: Range<usize> = ROUNDS..2 * ROUNDS;
 /// How many words are written at most.
 pub(crate) const MOST_WORDS: usize = ROUNDS * WORDS.len();
 /// How many words are written side by side.
@@ -38,6 +45,15 @@ pub struct Readable {
     pub passed: usize,
     /// How many words were written.
     pub tries: usize,
+}
+
+impl Readable {
+    fn of(words: &[Found]) -> Readable {
+        Readable {
+            passed: words.iter().filter(|word| word.passed).count(),
+            tries: words.len(),
+        }
+    }
 }
 
 /// Why a model has no letter heights.
@@ -66,46 +82,65 @@ impl Model {
         threads: usize,
         stage: Stage,
     ) -> Result<(Model, Readable), MeasureError> {
-        let mut found = Found::default();
-        let mut readable = Readable {
-            passed: 0,
-            tries: 0,
-        };
+        let mut all: Vec<Found> = Vec::new();
+        let (mut capitals, mut small) = (Vec::new(), Vec::new());
         for round in 0..ROUNDS {
-            let words = words(round);
-            let groups: Vec<_> = words.chunks(TOGETHER).collect();
-            let some = |i: usize| {
-                let words = groups[i];
-                let found = measure_words(&self, words, stage.control)?;
-                stage.add(words.len());
-                Some(found)
-            };
-            let all: Option<Vec<_>> = in_parallel(0..groups.len(), threads, &some)
-                .into_iter()
-                .collect();
-            for word in all.ok_or(MeasureError::Cancelled)?.into_iter().flatten() {
-                readable.tries += 1;
-                readable.passed += usize::from(word.passed);
-                found.capitals.extend(word.capitals);
-                found.small.extend(word.small);
+            let new = write_words(&self, &words(round..round + 1), threads, &stage);
+            for word in new.ok_or(MeasureError::Cancelled)? {
+                capitals.extend(&word.capitals);
+                small.extend(&word.small);
+                all.push(word);
             }
-            if found.capitals.len().min(found.small.len()) >= ENOUGH {
+            if capitals.len().min(small.len()) >= ENOUGH {
                 break;
             }
         }
         stage.finish();
-        let (cap, x) = heights(found.capitals, found.small).ok_or(MeasureError::Unreadable)?;
+        let (cap, x) = heights(capitals, small).ok_or(MeasureError::Unreadable)?;
+        let readable = Readable::of(&all);
         Ok((self.with_heights(cap, x), readable))
+    }
+
+    /// How many of `MOST_WORDS` words can be read, for a model that is still
+    /// learning. They are always the same ones, as steps of `stage`. `None`
+    /// when it was cancelled.
+    #[cfg(feature = "train")]
+    pub(crate) fn count_readable(&self, threads: usize, stage: &Stage) -> Option<Readable> {
+        let found = write_words(self, &words(ROUNDS_OF_LEARNING), threads, stage)?;
+        Some(Readable::of(&found))
     }
 }
 
-/// The words of a round, each with a seed that no other word of any round has.
-/// All are written after the same words, and with the same seed one bad start
-/// would spoil all of them.
-fn words(round: usize) -> Vec<(&'static str, u64)> {
-    let seed = |place: usize| Rng::derive(round as u64, place as u64);
-    let words = WORDS.iter().enumerate();
-    words.map(|(place, word)| (*word, seed(place))).collect()
+/// The words of these rounds, each with a seed that no other word of any round
+/// has. All are written after the same words, and with the same seed one bad
+/// start would spoil all of them.
+fn words(rounds: Range<usize>) -> Vec<(&'static str, u64)> {
+    let word = |round: usize, place: usize| {
+        let seed = Rng::derive(round as u64, place as u64);
+        (WORDS[place], seed)
+    };
+    rounds
+        .flat_map(|round| (0..WORDS.len()).map(move |place| word(round, place)))
+        .collect()
+}
+
+/// Writes words with their seeds on so many threads and measures them. Each
+/// word is a step. `None` when it was cancelled.
+fn write_words(
+    m: &Model,
+    words: &[(&str, u64)],
+    threads: usize,
+    stage: &Stage,
+) -> Option<Vec<Found>> {
+    let groups: Vec<_> = words.chunks(TOGETHER).collect();
+    let some = |i: usize| {
+        let found = measure_words(m, groups[i], stage.control)?;
+        stage.add(groups[i].len());
+        Some(found)
+    };
+    let all = in_parallel(0..groups.len(), threads, &some);
+    let all: Option<Vec<_>> = all.into_iter().collect();
+    Some(all?.into_iter().flatten().collect())
 }
 
 /// The heights of the letters in a word.
@@ -179,7 +214,7 @@ fn heights(capitals: Vec<f64>, small: Vec<f64>) -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
     use crate::testing::{real_model, tiny, tiny_with};
@@ -198,10 +233,81 @@ mod tests {
 
     #[test]
     fn every_word_of_every_round_has_its_own_seed() {
-        let all: Vec<(&str, u64)> = (0..ROUNDS).flat_map(words).collect();
+        let all = words(0..ROUNDS);
         assert_eq!(all.len(), MOST_WORDS);
         let seeds: std::collections::HashSet<u64> = all.iter().map(|w| w.1).collect();
         assert_eq!(seeds.len(), MOST_WORDS);
+    }
+
+    /// The number at the end is about words nothing was chosen by.
+    #[cfg(feature = "train")]
+    #[test]
+    fn learning_writes_the_words_with_other_seeds_than_the_last_check() {
+        let [learning, check] = [ROUNDS_OF_LEARNING, 0..ROUNDS].map(words);
+        assert_eq!(learning.len(), MOST_WORDS);
+        let seeds: std::collections::HashSet<u64> =
+            learning.iter().chain(&check).map(|w| w.1).collect();
+        assert_eq!(seeds.len(), 2 * MOST_WORDS);
+    }
+
+    /// The tiny model with letters for the word "mix", which is written once
+    /// in each round.
+    #[cfg(feature = "train")]
+    #[test]
+    fn learning_counts_the_words_that_pass_the_limit() {
+        for (limit, passed) in [(f32::MAX, ROUNDS), (0.0, 0)] {
+            let control = Control::new();
+            let m = tiny_with(" mix.", limit);
+            let found = m.count_readable(2, &control.whole(MOST_WORDS));
+            let expected = Readable {
+                passed,
+                tries: MOST_WORDS,
+            };
+            assert_eq!(found, Some(expected));
+            assert_eq!(control.progress(), 1.0);
+        }
+    }
+
+    /// A limit that half of the words "mix" with these seeds pass.
+    fn middle_score(seeds: &[u64]) -> f32 {
+        let texts: Vec<&[usize]> = seeds.iter().map(|_| &[1, 2, 3][..]).collect();
+        let never = AtomicBool::new(false);
+        let tries = write_many(&tiny(), &texts, 1.3, seeds, &never).unwrap();
+        let mut scores: Vec<f32> = tries.iter().map(|t| t.score).collect();
+        scores.sort_by(f32::total_cmp);
+        let half = scores.len() / 2;
+        scores[half - 1].midpoint(scores[half])
+    }
+
+    #[test]
+    fn the_number_of_threads_changes_no_word() {
+        let words: Vec<(&str, u64)> = (0..30).map(|seed| ("mix", seed)).collect();
+        let limit = middle_score(&(0..30).collect::<Vec<_>>());
+        let write = |threads| {
+            let m = tiny_with(" mix.", limit);
+            let all = write_words(&m, &words, threads, &Control::new().whole(30));
+            let all = all.unwrap().into_iter();
+            all.map(|w| (w.passed, w.small)).collect::<Vec<_>>()
+        };
+        let expected = write(1);
+        let passed = expected.iter().filter(|w| w.0).count();
+        assert_eq!(passed, 15);
+        for threads in [2, 3, 8] {
+            assert_eq!(write(threads), expected, "{threads}");
+        }
+    }
+
+    /// Each thread can only end the words it is at.
+    #[test]
+    fn writing_words_can_be_cancelled_in_between() {
+        let words: Vec<(&str, u64)> = (0..400).map(|seed| ("mix", seed)).collect();
+        let control = Control::new();
+        control.cancel_at.store(40, Ordering::Relaxed);
+        let m = tiny_with(" mix.", 1.0);
+        assert!(write_words(&m, &words, 2, &control.whole(400)).is_none());
+        let late = control.late.load(Ordering::Relaxed);
+        assert!(late <= 1, "{late}");
+        assert!(control.progress() < 0.2, "{}", control.progress());
     }
 
     /// Which tries can be read depends on their seeds.
