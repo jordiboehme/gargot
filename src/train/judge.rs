@@ -75,15 +75,35 @@ impl Limits {
     }
 }
 
+/// Made-up texts of `words` with `space` between them, about `length` letters
+/// long, one beginning with each word.
+fn fillers(length: usize, words: &[Vec<usize>], space: &[usize]) -> Vec<Vec<usize>> {
+    let longest = words.iter().map(Vec::len).max().unwrap_or(0);
+    let off = |text: &Vec<usize>| text.len().abs_diff(length);
+    let one = |first: usize| {
+        let join = |text: &[usize], word: &[usize]| [text, space, word].concat();
+        let mut text = words[first].clone();
+        let mut next = words.iter().cycle().skip(first + 1);
+        // As long as even the longest word stays short of the length.
+        while text.len() + space.len() + longest < length {
+            text = join(&text, next.next()?);
+        }
+        // The last word is the one that comes nearest, if any does.
+        let longer = words.iter().map(|word| join(&text, word));
+        std::iter::once(text.clone()).chain(longer).min_by_key(off)
+    };
+    (0..words.len()).filter_map(one).collect()
+}
+
 /// The texts `right` is compared with: up to `WRONG` different ones, from
-/// `others` first and then from `words`, the nearest in length first.
+/// `others` first and then from `fillers`, the nearest in length first.
 fn wrong_texts<'a>(
     right: &[usize],
     others: &[&'a [usize]],
-    words: &[&'a [usize]],
+    fillers: &[&'a [usize]],
 ) -> Vec<&'a [usize]> {
     let mut wrong = Vec::new();
-    for texts in [others, words] {
+    for texts in [others, fillers] {
         let mut texts = texts.to_vec();
         texts.sort_by_key(|text| text.len().abs_diff(right.len()));
         for text in texts {
@@ -124,7 +144,7 @@ pub(crate) fn judge_lines(
     let texts: Vec<&[usize]> = lines.iter().map(|line| &line.text[..]).collect();
     // Words the model cannot write are left out.
     let words: Vec<Vec<usize>> = WORDS.iter().filter_map(|w| numbers(m, w)).collect();
-    let words: Vec<&[usize]> = words.iter().map(Vec::as_slice).collect();
+    let space = numbers(m, " ").unwrap_or_default();
     let some = |i: usize| {
         let range = i * TOGETHER..lines.len().min((i + 1) * TOGETHER);
         let inks: Vec<Ink> = lines[range.clone()]
@@ -135,7 +155,9 @@ pub(crate) fn judge_lines(
         let all = log_probs(m, &inks, &control.stop)?;
         let judged = texts[range].iter().zip(all).map(|(right, log_probs)| {
             let own = score(&log_probs, right);
-            let wrong = wrong_texts(right, &texts, &words)
+            let fillers = fillers(right.len(), &words, &space);
+            let fillers: Vec<&[usize]> = fillers.iter().map(Vec::as_slice).collect();
+            let wrong = wrong_texts(right, &texts, &fillers)
                 .into_iter()
                 .map(|text| score(&log_probs, text))
                 .fold(f32::INFINITY, f32::min);
@@ -236,17 +258,73 @@ mod tests {
     }
 
     #[test]
-    fn words_fill_up_when_other_texts_are_few() {
+    fn fillers_fill_up_when_other_texts_are_few() {
         let words: Vec<Vec<usize>> = (1..=30).map(|n| vec![2; n]).collect();
         let words: Vec<&[usize]> = words.iter().map(Vec::as_slice).collect();
         let others: [&[usize]; 3] = [&[1; 50], &[3; 5], &[2; 4]];
         let found = wrong_texts(&[3; 5], &others, &words);
         assert_eq!(found.len(), WRONG);
         assert_eq!(found[..2], [&[2; 4][..], &[1; 50]]);
-        // The word that is one of the other texts counts once.
+        // The filler that is one of the other texts counts once.
         assert_eq!(found.iter().filter(|t| **t == [2; 4]).count(), 1);
         assert_eq!(found[2], [2; 5]);
         assert!(!found.contains(&&[3; 5][..]));
+    }
+
+    /// The words and the space of `measure.rs`, each letter as its code.
+    fn some_words() -> (Vec<Vec<usize>>, Vec<usize>) {
+        let code = |text: &str| text.chars().map(|c| c as usize).collect();
+        (WORDS.iter().map(|w| code(w)).collect(), code(" "))
+    }
+
+    /// What a line of `length` letters is compared with when there is only
+    /// one other text.
+    fn filled_up(length: usize) -> Vec<Vec<usize>> {
+        let (words, space) = some_words();
+        let fillers = fillers(length, &words, &space);
+        let fillers: Vec<&[usize]> = fillers.iter().map(Vec::as_slice).collect();
+        let right = vec![1; length];
+        let other: [&[usize]; 2] = [&right, &[2; 9]];
+        let found = wrong_texts(&right, &other, &fillers);
+        assert_eq!(found.len(), WRONG);
+        assert_eq!(found[0], [2; 9]);
+        for (i, text) in found.iter().enumerate() {
+            assert!(*text != right && !found[..i].contains(text), "{text:?}");
+        }
+        found[1..].iter().map(|t| t.to_vec()).collect()
+    }
+
+    #[test]
+    fn fillers_are_as_long_as_the_line() {
+        for length in [12, 30, 75] {
+            for text in filled_up(length) {
+                assert!(text.len().abs_diff(length) <= 2, "{length}: {}", text.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_very_short_text_gets_single_words() {
+        let space = ' ' as usize;
+        for length in [0, 4] {
+            for text in filled_up(length) {
+                assert!((3..=5).contains(&text.len()), "{length}: {}", text.len());
+                assert!(!text.contains(&space));
+            }
+        }
+    }
+
+    #[test]
+    fn fillers_are_words_with_spaces_between_them() {
+        let (words, space) = some_words();
+        let all = fillers(30, &words, &space);
+        assert_eq!(all.len(), words.len());
+        for filler in &all {
+            let mut parts = filler.split(|c| *c == space[0]);
+            assert!(parts.all(|p| words.iter().any(|w| w == p)), "{filler:?}");
+        }
+        assert_eq!(all, fillers(30, &words, &space));
+        assert!(fillers(30, &[], &space).is_empty());
     }
 
     #[test]
@@ -319,6 +397,41 @@ mod tests {
         }
     }
 
+    /// `text` as Gargot writes it.
+    fn written(m: &Model, text: &str, seed: u64) -> Sample {
+        let options = Options::default().seed(seed);
+        let line = m.write(text, &options, &Control::new()).unwrap();
+        Sample {
+            text: text.into(),
+            strokes: line.strokes,
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the real model"]
+    fn a_wrong_text_among_few_lines_is_not_used() {
+        let (m, _) = real_model();
+        let texts = [
+            "The old miller opens the door",
+            "My sister reads a long book",
+            "A small dog waits for the bus",
+            "Our teacher likes green apples",
+            "We paint the fence on Sunday",
+        ];
+        let mut samples: Vec<Sample> = texts
+            .iter()
+            .enumerate()
+            .map(|(seed, text)| written(&m, text, seed as u64))
+            .collect();
+        samples[4].text = "Bring two cups of hot coffee".into();
+        let found = m.judge(&samples, &Control::new()).unwrap();
+        for (s, j) in samples.iter().zip(&found) {
+            println!("{:6.3} {:6.3} {:?} {}", j.score, j.wrong, j.verdict, s.text);
+        }
+        assert!(found[..4].iter().all(|j| j.verdict == Verdict::Use));
+        assert_ne!(found[4].verdict, Verdict::Use);
+    }
+
     #[test]
     #[ignore = "needs the real model"]
     fn swapped_texts_are_not_used() {
@@ -341,14 +454,7 @@ mod tests {
             .flat_map(|s| deeds.iter().map(move |d| format!("{s} {d}")));
         let mut samples: Vec<Sample> = texts
             .enumerate()
-            .map(|(seed, text)| {
-                let options = Options::default().seed(seed as u64);
-                let line = m.write(&text, &options, &Control::new()).unwrap();
-                Sample {
-                    text,
-                    strokes: line.strokes,
-                }
-            })
+            .map(|(seed, text)| written(&m, &text, seed as u64))
             .collect();
         assert_eq!(samples.len(), 40);
         // Each of every fourth line gets the text of the next of them.
