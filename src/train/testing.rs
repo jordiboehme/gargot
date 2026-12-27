@@ -68,6 +68,36 @@ pub(crate) fn largest_error(g: &Weights, expected: &BTreeMap<String, Vec<f32>>) 
     errors.into_iter().fold(0.0, f64::max)
 }
 
+/// How the loss changes along the gradient `g` by finite differences, over
+/// what the gradient says about it. 1 when the gradient is right.
+pub(crate) fn slope(w: &Weights, g: &Weights, loss: impl Fn(&Weights) -> f64) -> f64 {
+    let at = |far: f32| {
+        let mut w = w.clone();
+        for (w, g) in w.0.values_mut().zip(g.0.values()) {
+            for (w, g) in w.data.iter_mut().zip(&g.data) {
+                *w += far * g;
+            }
+        }
+        loss(&w)
+    };
+    let length = length(g.0.values().flat_map(|t| &t.data).copied());
+    // As a step of this length, whatever the gradient is like.
+    let far = 0.01 / length;
+    (at(far as f32) - at(-far as f32)) / (2.0 * far * length * length)
+}
+
+/// The shortest line there is and the longest: one letter of one point, and
+/// 2600 points.
+pub(crate) fn shortest_and_longest() -> [Line; 2] {
+    let short = Line {
+        text: vec![2],
+        steps: vec![[0.3, -0.4, 1.0]],
+    };
+    let mut long = wavy_line(5, 2600, 4);
+    long.text.truncate(40);
+    [short, long]
+}
+
 /// A smooth line of `points` points and one letter for every 10 of them,
 /// from the first `letters` of an alphabet.
 pub(crate) fn wavy_line(letters: usize, points: usize, seed: u64) -> Line {

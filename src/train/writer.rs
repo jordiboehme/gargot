@@ -8,6 +8,12 @@ use super::weights::{Weights, share_lines};
 use crate::net::sigmoid;
 use crate::writer::{look, side_by_side};
 
+/// Beyond these limits writing cannot tell the outputs apart: `tanh` gives a
+/// correlation of 1, and a deviation is less than the numbers of a pen step
+/// can show. Learning would get numbers there that are too large.
+const LARGEST_CORRELATION: f32 = 9.0;
+const SMALLEST_DEVIATION: f32 = -16.0;
+
 /// How well the network predicts lines, as sums over all their points.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Loss {
@@ -230,7 +236,12 @@ fn look_back(
         let (height, sharpness) = (p[i].exp(), p[n + i].exp());
         for (u, letter) in text.iter().enumerate() {
             let away = kappa[i] - (u + 1) as f32;
-            let part = d_letters[*letter] * height * (-sharpness * away * away).exp();
+            let seen = height * (-sharpness * away * away).exp();
+            // Not seen at all: the sharpness can be infinite here.
+            if seen == 0.0 {
+                continue;
+            }
+            let part = d_letters[*letter] * seen;
             d[i] += part;
             d[n + i] -= part * sharpness * away * away;
             d_kappa[i] -= part * 2.0 * sharpness * away;
@@ -249,21 +260,26 @@ fn look_back(
 /// exponent (24, 25) is a sum of two squares, and nothing is divided by a
 /// number near zero:
 /// `z / (1 - rho^2) = (x * cosh(r) - y * sinh(r))^2 + y^2`.
+///
+/// Correlations and deviations beyond the limits count as the limit. Their
+/// gradient still goes to the output itself, so learning can bring it back.
 fn point_loss(out: &[f32], step: [f32; 3], back: Option<(&mut [f32], [f32; 2])>) -> [f32; 2] {
     let m = out.len() / 6;
     let of = |kind: usize| &out[1 + kind * m..][..m];
+    // The logs of the deviations, and the step from the mean in deviations.
+    let deviations = |i: usize| [3, 4].map(|kind| of(kind)[i].max(SMALLEST_DEVIATION));
     let away = |i: usize| {
-        let x = (step[0] - of(1)[i]) * (-of(3)[i]).exp();
-        let y = (step[1] - of(2)[i]) * (-of(4)[i]).exp();
-        (x, y, of(5)[i])
+        let [dx, dy] = deviations(i);
+        let x = (step[0] - of(1)[i]) * (-dx).exp();
+        let y = (step[1] - of(2)[i]) * (-dy).exp();
+        let r = of(5)[i].clamp(-LARGEST_CORRELATION, LARGEST_CORRELATION);
+        (x, y, r)
     };
     // The log of each mixture's weight times its density.
     let part = |i: usize| {
-        let (x, y, r) = away(i);
+        let ((x, y, r), [dx, dy]) = (away(i), deviations(i));
         let square = (x * r.cosh() - y * r.sinh()).powi(2) + y * y;
-        let log_cosh = r.abs() + (-2.0 * r.abs()).exp().ln_1p() - std::f32::consts::LN_2;
-        let log_tau = std::f32::consts::TAU.ln();
-        of(0)[i] - log_tau - of(3)[i] - of(4)[i] + log_cosh - 0.5 * square
+        of(0)[i] - std::f32::consts::TAU.ln() - dx - dy + r.cosh().ln() - 0.5 * square
     };
     let parts: Vec<f32> = (0..m).map(part).collect();
     let (all, weights) = (log_sum(&parts), log_sum(of(0)));
@@ -281,8 +297,15 @@ fn point_loss(out: &[f32], step: [f32; 3], back: Option<(&mut [f32], [f32; 2])>)
             let (a, b) = (x * cosh - y * sinh, y * cosh - x * sinh);
             let mut put = |kind: usize, v: f32| d[1 + kind * m + i] = v;
             put(0, pen_share * (of(0)[i] - weights).exp() - own);
-            put(1, -own * a * cosh * (-of(3)[i]).exp());
-            put(2, -own * b * cosh * (-of(4)[i]).exp());
+            // Without a share the others are 0, also when a number below is
+            // too large.
+            if own == 0.0 {
+                (1..6).for_each(|kind| put(kind, 0.0));
+                continue;
+            }
+            let [dx, dy] = deviations(i);
+            put(1, -own * a * cosh * (-dx).exp());
+            put(2, -own * b * cosh * (-dy).exp());
             put(3, own * (1.0 - x * a * cosh));
             put(4, own * (1.0 - y * b * cosh));
             put(5, -own * (r.tanh() + a * b));
@@ -295,7 +318,9 @@ fn point_loss(out: &[f32], step: [f32; 3], back: Option<(&mut [f32], [f32; 2])>)
 mod tests {
     use super::*;
     use crate::testing::{real_model, tiny};
-    use crate::train::testing::{largest_error, speed, tiny_training, wavy_line};
+    use crate::train::testing::{
+        largest_error, shortest_and_longest, slope, speed, tiny_training, wavy_line,
+    };
 
     #[test]
     fn writer_gradients_match_pytorch() {
@@ -353,32 +378,82 @@ mod tests {
         assert!((0..5).all(|_| go() == first));
     }
 
-    /// The loss along the gradient, by finite differences.
     #[test]
-    fn a_small_step_lowers_the_loss_as_the_gradient_says() {
-        let mut w = Weights::of(&tiny(), "writer");
-        let line = wavy_line(5, 60, 1);
-        let mut g = w.zeros_like();
-        learn_step(&w, &[&line], 1.0, 1, &mut g);
-        let square: f64 =
-            g.0.values()
-                .flat_map(|t| &t.data)
-                .map(|v| f64::from(*v).powi(2))
-                .sum();
-        let mut at = |far: f32| {
-            let old = w.clone();
-            for (t, g) in w.0.values_mut().zip(g.0.values()) {
-                t.data
-                    .iter_mut()
-                    .zip(&g.data)
-                    .for_each(|(w, g)| *w += far * g);
+    fn the_gradient_is_the_slope_of_the_loss() {
+        let w = Weights::of(&tiny(), "writer");
+        let [short, long] = shortest_and_longest();
+        for lines in [&[&short][..], &[&short, &long]] {
+            let mut g = w.zeros_like();
+            learn_step(&w, lines, 1.0, 2, &mut g);
+            let found = slope(&w, &g, |w| {
+                let found = loss(w, lines, 2);
+                (found.pen + found.lift) / found.points as f64
+            });
+            assert!((found - 1.0).abs() < 1e-2, "{found}");
+        }
+    }
+
+    /// The loss and the gradient of a step for mixtures of the same weight,
+    /// each with means, logs of the deviations and correlation.
+    fn of_mixtures(mixtures: &[[f32; 5]]) -> (f32, Vec<f32>) {
+        let mut out = vec![0.0; 1 + mixtures.len()];
+        out.extend((0..5).flat_map(|kind| mixtures.iter().map(move |m| m[kind])));
+        let mut d = vec![0.0; out.len()];
+        let [pen, _] = point_loss(&out, [0.5, -0.8, 0.0], Some((&mut d, [1.0, 1.0])));
+        (pen, d)
+    }
+
+    #[test]
+    fn a_mixture_without_a_share_changes_nothing() {
+        let normal = [0.1, 0.2, 0.0, 0.3, 0.4];
+        let (alone, d_alone) = of_mixtures(&[normal]);
+        for extreme in [
+            [0.0, 0.0, 0.0, 0.0, 60.0],
+            [0.0, 0.0, 0.0, 0.0, -100.0],
+            [0.0, 0.0, -50.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, -100.0, 0.0],
+            [0.0, 0.0, -200.0, -200.0, 200.0],
+            [1e25, 0.0, 0.0, 0.0, 0.0],
+        ] {
+            let (pen, d) = of_mixtures(&[normal, extreme]);
+            let expected = alone + std::f32::consts::LN_2;
+            assert!((pen - expected).abs() < 1e-5, "{extreme:?}: {pen}");
+            // Both weights, then normal and extreme one after the other.
+            assert!((d[1] + 0.5).abs() < 1e-5 && (d[2] - 0.5).abs() < 1e-5);
+            for kind in 1..6 {
+                let (found, none) = (d[1 + 2 * kind], d[2 + 2 * kind]);
+                assert!(
+                    (found - d_alone[1 + kind]).abs() < 1e-5,
+                    "{extreme:?}: {d:?}"
+                );
+                assert_eq!(none, 0.0, "{extreme:?}: {d:?}");
             }
-            let found = loss(&w, &[&line], 1);
-            w = old;
-            (found.pen + found.lift) / found.points as f64
-        };
-        let slope = (at(0.01) - at(-0.01)) / 0.02;
-        assert!((slope / square - 1.0).abs() < 1e-2, "{slope} {square}");
+        }
+    }
+
+    #[test]
+    fn extreme_mixtures_alone_still_give_numbers() {
+        for r in [0.0, 60.0, -100.0, 1000.0] {
+            for deviation in [0.0, -50.0, -1000.0] {
+                let (pen, d) = of_mixtures(&[[0.1, 0.2, deviation, deviation, r]]);
+                assert!(pen.is_finite(), "{r} {deviation}: {pen}");
+                assert!(d.iter().all(|v| v.is_finite()), "{r} {deviation}: {d:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_very_sharp_window_gives_numbers() {
+        let (mut d_kappa, mut d) = ([0.0], [0.0; 3]);
+        look_back(
+            &[0, 1],
+            &[0.0, 100.0, 0.0],
+            &[30.5],
+            &[1.0, 1.0],
+            &mut d_kappa,
+            &mut d,
+        );
+        assert_eq!((d_kappa, d), ([0.0], [0.0; 3]));
     }
 
     /// Writing and learning must be the same network.

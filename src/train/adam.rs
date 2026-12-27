@@ -26,8 +26,10 @@ impl Adam {
 
     /// Moves `w` against the gradient `g`, which is made shorter when its
     /// length is above `limit`. A gradient that is not finite changes nothing
-    /// at all; then this is false.
+    /// at all; then this is false. `w` and `g` must have the tensors `new` got.
     pub(crate) fn step(&mut self, w: &mut Weights, g: &Weights, rate: f32, limit: f32) -> bool {
+        w.assert_same_tensors(&self.mean);
+        w.assert_same_tensors(g);
         let numbers = g.0.values().flat_map(|t| &t.data);
         let length = numbers.map(|v| f64::from(*v).powi(2)).sum::<f64>().sqrt();
         if !length.is_finite() {
@@ -115,5 +117,23 @@ mod tests {
         for bad in [f32::NAN, f32::INFINITY] {
             assert_eq!(run(Some(bad)), expected);
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "other tensors")]
+    fn a_gradient_for_other_tensors_is_refused() {
+        let r = tiny_training().adam;
+        let mut w = weights(&r.start);
+        let g = weights(&r.steps[0].gradient[..1]);
+        Adam::new(&w).step(&mut w, &g, r.rate, r.limit);
+    }
+
+    #[test]
+    #[should_panic(expected = "other tensors")]
+    fn weights_of_another_network_are_refused() {
+        let r = tiny_training().adam;
+        let mut w = weights(&r.start[..1]);
+        let g = weights(&r.steps[0].gradient[..1]);
+        Adam::new(&weights(&r.start)).step(&mut w, &g, r.rate, r.limit);
     }
 }

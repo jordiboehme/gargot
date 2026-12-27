@@ -52,8 +52,19 @@ impl Weights {
         self.0.get_mut(name).expect("every network has its tensors")
     }
 
-    /// Adds the numbers of `other`, which has the same tensors.
+    /// Panics when `other` does not have the same tensors: they are paired by
+    /// their order.
+    pub(crate) fn assert_same_tensors(&self, other: &Weights) {
+        let sizes = |w: &Weights| -> Vec<(String, usize)> {
+            let size = |(name, t): (&String, &Tensor)| (name.clone(), t.data.len());
+            w.0.iter().map(size).collect()
+        };
+        assert_eq!(sizes(self), sizes(other), "these are other tensors");
+    }
+
+    /// Adds the numbers of `other`, which must have the same tensors.
     pub(crate) fn add(&mut self, other: &Weights) {
+        self.assert_same_tensors(other);
         for (a, b) in self.0.values_mut().zip(other.0.values()) {
             for (a, b) in a.data.iter_mut().zip(&b.data) {
                 *a += b;
@@ -148,5 +159,21 @@ mod tests {
         assert_eq!(groups(&[], 4), [Vec::<usize>::new()]);
         let points = |line: &Line, _: Option<&mut Weights>| line.steps.len();
         assert_eq!(share_lines(&lines, 3, None, &points), [10, 80, 30, 40, 0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "other tensors")]
+    fn a_gradient_of_the_other_network_is_refused() {
+        let [mut a, b] = ["writer", "reader"].map(|n| Weights::of(&tiny(), n));
+        a.add(&b);
+    }
+
+    #[test]
+    #[should_panic(expected = "other tensors")]
+    fn a_tensor_of_another_length_is_refused() {
+        let mut a = Weights::of(&tiny(), "writer");
+        let mut b = a.zeros_like();
+        b.get_mut("writer.output_layer.bias").data.pop();
+        a.add(&b);
     }
 }

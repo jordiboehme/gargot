@@ -6,25 +6,47 @@ use super::sample::Line;
 use super::weights::{Weights, share_lines};
 use crate::reader::{lattice, log_add, log_softmax, sources, without_size};
 
+/// How well the network reads lines.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Loss {
+    /// The CTC loss for each letter of a text, as a mean over all lines. A
+    /// line whose loss is not finite, because it cannot hold its text or the
+    /// weights are broken, is in the mean as 0. Infinite when no line counts.
+    pub mean: f64,
+    /// How many lines have a finite loss. Only when these are all can `mean`
+    /// be compared with another one.
+    pub lines: usize,
+}
+
 /// The loss of `lines` without a gradient.
-pub(crate) fn loss(w: &Weights, lines: &[&Line], threads: usize) -> f64 {
+pub(crate) fn loss(w: &Weights, lines: &[&Line], threads: usize) -> Loss {
     go(w, lines, threads, None)
 }
 
-/// The CTC loss for each letter of its text, as a mean over the `lines`. Adds
-/// its gradient to `g`. A line that cannot hold its text counts as 0.
-pub(crate) fn learn_step(w: &Weights, lines: &[&Line], threads: usize, g: &mut Weights) -> f64 {
+/// The loss of `lines`. Adds the gradient of its mean to `g`.
+pub(crate) fn learn_step(w: &Weights, lines: &[&Line], threads: usize, g: &mut Weights) -> Loss {
     go(w, lines, threads, Some(g))
 }
 
-fn go(w: &Weights, lines: &[&Line], threads: usize, g: Option<&mut Weights>) -> f64 {
+fn go(w: &Weights, lines: &[&Line], threads: usize, g: Option<&mut Weights>) -> Loss {
     let net = Net::new(w);
     let one = |line: &Line, g: Option<&mut Weights>| {
         // How much the loss of this line counts.
         let share = 1.0 / (lines.len() * line.text.len().max(1)) as f64;
-        share * net.line(line, share as f32, g)
+        Some(share * net.line(line, share as f32, g)?)
     };
-    share_lines(lines, threads, g, &one).iter().sum()
+    let counted: Vec<f64> = share_lines(lines, threads, g, &one)
+        .into_iter()
+        .flatten()
+        .collect();
+    Loss {
+        mean: if counted.is_empty() {
+            f64::INFINITY
+        } else {
+            counted.iter().sum()
+        },
+        lines: counted.len(),
+    }
 }
 
 /// The reading network, ready to learn.
@@ -62,19 +84,17 @@ impl Net {
         }
     }
 
-    /// The CTC loss of one line, not divided by its letters, and 0 when it is
-    /// not finite. With `g`, adds the gradient times `share`.
-    fn line(&self, line: &Line, share: f32, g: Option<&mut Weights>) -> f64 {
+    /// The CTC loss of one line, not divided by its letters. `None` when it
+    /// is not finite. With `g`, adds the gradient times `share`.
+    fn line(&self, line: &Line, share: f32, g: Option<&mut Weights>) -> Option<f64> {
         let (mut layers, values, log_probs) = self.forward(line);
-        let Some(found) = ctc(&log_probs, self.classes, &line.text) else {
-            return 0.0;
-        };
+        let found = ctc(&log_probs, self.classes, &line.text)?;
         if let Some(g) = g {
             let pairs = log_probs.iter().zip(&found.shares);
             let d: Vec<f32> = pairs.map(|(p, own)| share * (p.exp() - own)).collect();
             self.back(line.steps.len(), &mut layers, &values, &d, g);
         }
-        found.loss
+        Some(found.loss)
     }
 
     /// What each layer did, the outputs of the last one, and the log
@@ -234,7 +254,9 @@ fn ways<'a>(
 mod tests {
     use super::*;
     use crate::testing::{real_model, tiny};
-    use crate::train::testing::{largest_error, speed, tiny_training, wavy_line};
+    use crate::train::testing::{
+        largest_error, shortest_and_longest, slope, speed, tiny_training, wavy_line,
+    };
     use crate::writer::{Ink, InkPoint};
 
     fn numbers(g: &Weights) -> Vec<f32> {
@@ -249,7 +271,8 @@ mod tests {
         for threads in [1, 2, 8] {
             let mut g = w.zeros_like();
             let found = learn_step(&w, &lines, threads, &mut g);
-            assert!((found / r.ctc - 1.0).abs() < 1e-5, "{found} {}", r.ctc);
+            assert!((found.mean / r.ctc - 1.0).abs() < 1e-5, "{found:?}");
+            assert_eq!(found.lines, 3);
             assert_eq!(found, loss(&w, &lines, threads));
             let error = largest_error(&g, &r.gradients);
             println!("largest error {error:e}");
@@ -291,14 +314,36 @@ mod tests {
         let one = learn_step(&w, &[&lines[0]], 1, &mut alone);
         let all = [&short, &lines[0], &twins, &empty, &broken];
         let five = learn_step(&w, &all, 1, &mut beside);
-        assert!((five * 5.0 / one - 1.0).abs() < 1e-6, "{five} {one}");
+        assert_eq!((one.lines, five.lines), (1, 1));
+        let off = five.mean * 5.0 / one.mean - 1.0;
+        assert!(off.abs() < 1e-6, "{five:?} {one:?}");
         for (a, b) in numbers(&alone).iter().zip(numbers(&beside)) {
             assert!((a - b * 5.0).abs() < 1e-5, "{a} {b}");
         }
         let mut nothing = w.zeros_like();
-        assert_eq!(learn_step(&w, &[&short, &empty], 2, &mut nothing), 0.0);
-        assert_eq!(learn_step(&w, &[], 2, &mut nothing), 0.0);
+        for lines in [&[&short, &empty][..], &[]] {
+            assert_eq!(learn_step(&w, lines, 2, &mut nothing), NOTHING);
+            assert_eq!(loss(&w, lines, 2), NOTHING);
+        }
         assert!(numbers(&nothing).iter().all(|v| *v == 0.0));
+    }
+
+    /// What no line gives.
+    const NOTHING: Loss = Loss {
+        mean: f64::INFINITY,
+        lines: 0,
+    };
+
+    #[test]
+    fn broken_weights_never_look_good() {
+        let mut w = Weights::of(&tiny(), "reader");
+        w.get_mut("reader.fc.bias").data[0] = f32::NAN;
+        let lines = tiny_training().lines();
+        let lines: Vec<&Line> = lines.iter().collect();
+        assert_eq!(loss(&w, &lines, 2), NOTHING);
+        let mut g = w.zeros_like();
+        assert_eq!(learn_step(&w, &lines, 2, &mut g), NOTHING);
+        assert!(numbers(&g).iter().all(|v| *v == 0.0));
     }
 
     #[test]
@@ -318,6 +363,18 @@ mod tests {
         assert!((0..5).all(|_| go() == first));
     }
 
+    #[test]
+    fn the_gradient_is_the_slope_of_the_loss() {
+        let w = Weights::of(&tiny(), "reader");
+        let [short, long] = shortest_and_longest();
+        for lines in [&[&short][..], &[&short, &long]] {
+            let mut g = w.zeros_like();
+            learn_step(&w, lines, 2, &mut g);
+            let found = slope(&w, &g, |w| loss(w, lines, 2).mean);
+            assert!((found - 1.0).abs() < 1e-2, "{found}");
+        }
+    }
+
     /// Learning must see the same as reading does.
     #[test]
     fn the_loss_is_the_score_of_the_reader() {
@@ -331,7 +388,7 @@ mod tests {
         };
         let points = line.steps.iter().map(point).collect();
         let score = crate::reader::read(&m, &Ink { points }, &line.text).score;
-        let found = loss(&Weights::of(&m, "reader"), &[&line], 1);
+        let found = loss(&Weights::of(&m, "reader"), &[&line], 1).mean;
         assert!((found - f64::from(score)).abs() < 1e-4, "{found} {score}");
     }
 
