@@ -27,7 +27,10 @@ pub struct Sample {
     /// What was written.
     pub text: String,
     /// The pen strokes as x, y in any unit, y goes down, in the order they
-    /// were written. All samples of one call must have the same unit.
+    /// were written. All samples of one call must have the same unit. The
+    /// writing should have about the same size, too. A few large headings do
+    /// no harm. When many lines are three times larger than the others, scale
+    /// them down first, or small lines can be left out.
     pub strokes: Vec<Vec<[f64; 2]>>,
     /// Whether the text is known to be right: a person confirmed it, or
     /// copied it from a practice page. Such a line is learned from even when
