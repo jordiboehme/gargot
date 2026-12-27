@@ -197,8 +197,9 @@ fn go_through(
             let rate = rate(course.rate, step, steps);
             step += 1;
             // A gradient that is not finite changes nothing.
-            adam.step(&mut now, &g, rate, course.limit);
-            average.follow(&now, share);
+            if adam.step(&mut now, &g, rate, course.limit) {
+                average.follow(&now, share);
+            }
             stage.add(batch.len());
         }
         Ok(average.clone())
@@ -322,7 +323,9 @@ mod tests {
         assert_eq!(batches.len(), 2);
         for (step, batch) in batches.iter().enumerate() {
             let g = network.gradient(&last, batch, &run).unwrap();
-            adam.step(&mut last, &g, rate(course.rate, step, 2), course.limit);
+            if !adam.step(&mut last, &g, rate(course.rate, step, 2), course.limit) {
+                continue;
+            }
             for (average, last) in average.0.values_mut().zip(last.0.values()) {
                 for (average, last) in average.data.iter_mut().zip(&last.data) {
                     *average += share * (last - *average);
@@ -349,6 +352,35 @@ mod tests {
         let held: Vec<&Line> = lines.held.iter().collect();
         let loss = WRITER_ALONE.loss(&average, &held, &run).unwrap();
         assert_eq!(kept.after, loss);
+    }
+
+    /// The first step is good, in the second one a line has no numbers.
+    #[test]
+    fn a_gradient_that_is_not_finite_moves_neither_the_last_weights_nor_the_average() {
+        let mut lines = wavy(20);
+        let control = Control::new();
+        let run = Run::new(&LearnOptions::default(), &control, 50);
+        let order = mixed(20, Rng::derive(run.seed_for(MIX_WRITER), 0));
+        lines.learn[order[19]].steps[5][0] = f32::NAN;
+        let share = 1.0 / 12.0;
+        let [last, average] = by_hand(WRITER_ALONE, &lines, share);
+        // Only one step, so the average went one share of the way.
+        let mut once = Weights::of(&tiny(), "writer");
+        assert_ne!(bits(&last), bits(&once));
+        once.follow(&last, share);
+        assert_eq!(bits(&average), bits(&once));
+
+        let with = Course {
+            rounds: 1,
+            ..WRITER
+        };
+        let without = Course {
+            average: None,
+            ..with
+        };
+        let kept = |course| bits(&learned(course, WRITER_ALONE, &lines).weights);
+        assert_eq!(kept(&without), bits(&last));
+        assert_eq!(kept(&with), bits(&average));
     }
 
     #[test]

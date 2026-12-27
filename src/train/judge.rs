@@ -145,7 +145,7 @@ pub(crate) fn judge_lines(
     // Words the model cannot write are left out.
     let words: Vec<Vec<usize>> = WORDS.iter().filter_map(|w| numbers(m, w)).collect();
     let space = numbers(m, " ").unwrap_or_default();
-    let some = |i: usize| {
+    let judge_group = |i: usize| {
         let range = i * TOGETHER..lines.len().min((i + 1) * TOGETHER);
         let inks: Vec<Ink> = lines[range.clone()]
             .iter()
@@ -185,7 +185,9 @@ pub(crate) fn judge_lines(
             .collect::<Option<Vec<_>>>()
     };
     let groups = lines.len().div_ceil(TOGETHER);
-    let all: Option<Vec<_>> = in_parallel(0..groups, threads, &some).into_iter().collect();
+    let all: Option<Vec<_>> = in_parallel(0..groups, threads, &judge_group)
+        .into_iter()
+        .collect();
     let all = all.ok_or(TrainError::Cancelled)?;
     stage.finish();
     Ok(all.concat())
@@ -193,8 +195,9 @@ pub(crate) fn judge_lines(
 
 impl Model {
     /// Says for each sample whether its text is what the ink says, in the
-    /// order of the samples. All of them must have the same unit. It can take
-    /// a while; `control` tells another thread how far it is, and stops it.
+    /// order of the samples. All samples of one call must have the same unit,
+    /// as they are brought to one size together. It can take a while;
+    /// `control` tells another thread how far it is, and stops it.
     pub fn judge(
         &self,
         samples: &[Sample],

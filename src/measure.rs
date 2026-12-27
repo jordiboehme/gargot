@@ -179,8 +179,10 @@ fn heights(capitals: Vec<f64>, small: Vec<f64>) -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
-    use crate::testing::{real_model, tiny};
+    use crate::testing::{real_model, tiny, tiny_with};
 
     #[test]
     fn the_limit_decides_what_is_measured() {
@@ -200,6 +202,28 @@ mod tests {
         assert_eq!(all.len(), MOST_WORDS);
         let seeds: std::collections::HashSet<u64> = all.iter().map(|w| w.1).collect();
         assert_eq!(seeds.len(), MOST_WORDS);
+    }
+
+    /// Which tries can be read depends on their seeds.
+    #[test]
+    fn each_word_is_written_with_its_own_seed() {
+        let m = tiny();
+        let text = [1, 2, 3];
+        let seeds: Vec<u64> = (0..6).collect();
+        let never = AtomicBool::new(false);
+        let alone = |seed: &u64| write_many(&m, &[&text], 1.3, &[*seed], &never).unwrap()[0].score;
+        let scores: Vec<f32> = seeds.iter().map(alone).collect();
+        let mut sorted = scores.clone();
+        sorted.sort_by(f32::total_cmp);
+        let limit = sorted[2].midpoint(sorted[3]);
+        let expected: Vec<bool> = scores.iter().map(|score| *score < limit).collect();
+        assert_eq!(expected.iter().filter(|e| **e).count(), 3, "{scores:?}");
+
+        let words: Vec<(&str, u64)> = seeds.iter().map(|seed| ("abc", *seed)).collect();
+        let m = tiny_with(" abc.", limit);
+        let found = measure_words(&m, &words, &Control::new()).unwrap();
+        let passed: Vec<bool> = found.iter().map(|word| word.passed).collect();
+        assert_eq!(passed, expected, "{scores:?}");
     }
 
     #[test]

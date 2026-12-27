@@ -34,6 +34,18 @@ pub(crate) fn real_model() -> (Model, PathBuf) {
     (model, path.parent().unwrap().to_path_buf())
 }
 
+/// The tiny model with other letters, 5 of them, and any limit, also one no
+/// model file can have: its scores are far above 1.
+pub(crate) fn tiny_with(alphabet: &str, pass: f32) -> Model {
+    let m = tiny();
+    let header = crate::model::Header {
+        alphabet: alphabet.into(),
+        pass,
+        ..m.header().clone()
+    };
+    Model::assemble(header, |name, _, _| Ok(m.numbers(name))).unwrap()
+}
+
 /// The tiny model with numbers in its networks that lead nowhere.
 pub(crate) fn senseless() -> Model {
     let bytes = include_bytes!("../tests/fixtures/tiny.fchw");

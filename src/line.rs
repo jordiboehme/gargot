@@ -634,7 +634,7 @@ mod tests {
     use super::*;
     use crate::marks::around;
     use crate::reader::PASS;
-    use crate::testing::{real_model, senseless, tiny};
+    use crate::testing::{real_model, senseless, tiny, tiny_with};
 
     fn go(line: &str, seed: u64) -> Result<WrittenLine, WriteError> {
         write_line(&tiny(), line, 0.5, seed, &Control::new())
@@ -836,6 +836,46 @@ mod tests {
         let w = best_with(&tiny(), score);
         assert!(w.hard_to_read);
         assert_eq!((w.counts.tries, w.counts.passed), (TRIES, 0));
+    }
+
+    /// The tiny model writes nothing that can be read with the usual limit.
+    #[test]
+    fn a_part_passes_with_the_limit_of_its_model() {
+        let written = |m: &Model, seed| {
+            let parts = parts("abc");
+            let mut all = write_parts(m, &parts, 1.3, seed, &Control::new(), 2).unwrap();
+            all.remove(0).unwrap()
+        };
+        let own = tiny_with(" abc.", 1000.0);
+        for seed in 0..4 {
+            let w = written(&tiny(), seed);
+            assert!(w.hard_to_read);
+            assert_eq!((w.counts.tries, w.counts.passed), (TRIES, 0));
+            let w = written(&own, seed);
+            assert!(!w.hard_to_read, "{seed}");
+            assert_eq!(w.counts.tries, ROUND, "{seed}");
+            assert!(w.counts.passed > 0, "{seed}");
+        }
+    }
+
+    #[test]
+    fn a_letter_is_clear_with_the_limit_of_its_model() {
+        let extra = [(0, Extra::Mark(crate::letters::Mark::Acute))];
+        let tries = |pass| {
+            // The letters of the words that begin with a Z.
+            let m = tiny_with(" zeo.", pass);
+            let seeds: Vec<u64> = (0..8).collect();
+            try_letter(&m, 'Z', &extra, 1.3, &seeds, &AtomicBool::new(false)).unwrap()
+        };
+        let clear = |t: &Try| t.letters[0].clear;
+        let (usual, own) = (tries(PASS), tries(1000.0));
+        let between = |t: &&Try| (PASS..1000.0).contains(&t.score);
+        assert!(usual.iter().filter(between).count() > 0);
+        for (usual, own) in usual.iter().zip(&own) {
+            assert_eq!(usual.score, own.score);
+            assert!(!clear(usual) && !usual.passes(PASS));
+            assert_eq!(clear(own), own.score < 1000.0);
+        }
     }
 
     #[test]

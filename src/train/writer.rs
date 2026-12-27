@@ -588,6 +588,34 @@ mod tests {
         assert_eq!(with, without);
     }
 
+    /// The unreadable line counts in the mean as 0, so the other one counts
+    /// half.
+    #[test]
+    fn a_line_that_cannot_be_read_halves_the_reward_of_the_other() {
+        let m = tiny();
+        let w = Weights::of(&m, "writer");
+        let reward = Reward::new(&m, 3.0).unwrap();
+        let good = wavy_line(5, 40, 1);
+        let mut bad = wavy_line(5, 3, 2);
+        bad.text = vec![1, 2, 3, 4];
+        // What the reward adds to the gradient of the pen.
+        let added = |lines: &[&Line]| {
+            let (mut with, mut without) = (w.zeros_like(), w.zeros_like());
+            let found = rewarded_step(&w, lines, 1.0, &reward, 1, &mut with);
+            learn_step(&w, lines, 1.0, 1, &mut without);
+            let numbers = |g: Weights| g.0.into_values().flat_map(|t| t.data);
+            let added = numbers(with).zip(numbers(without)).map(|(a, b)| a - b);
+            (found.reading.unwrap(), added.collect::<Vec<f32>>())
+        };
+        let (alone, d_alone) = added(&[&good]);
+        let (mixed, d_mixed) = added(&[&good, &bad]);
+        assert_eq!((alone.lines, mixed.lines), (1, 1));
+        assert_eq!(mixed.mean, alone.mean / 2.0);
+        let half: Vec<f32> = d_alone.iter().map(|v| v / 2.0).collect();
+        let error = error(&d_mixed, &half);
+        assert!(error < 1e-4, "{error}");
+    }
+
     /// The gradient of each line is for the mean over its own points.
     #[test]
     fn lines_do_not_change_each_other() {

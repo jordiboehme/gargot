@@ -22,7 +22,8 @@ const FEWEST_LINES: usize = 50;
 /// One line of this many is held back.
 const HELD_BACK: usize = 10;
 /// How much it counts for the network that writes whether its writing can be
-/// read. With 0 it learns only to move the pen as the person does.
+/// read. With 0 it learns only to move the pen as the person does. The time
+/// estimates, see `JUDGE_TIME`, assume that it is not 0.
 const READING_WEIGHT: f32 = 3.0;
 /// How learning goes on. [`LearnOptions::default`] is a good start.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -370,7 +371,8 @@ impl<'a> Run<'a> {
 /// score for the limit and to write a word. Measured with the Ductus model
 /// and 120 lines: the writer learned from a line in 130 ms, with the reward
 /// for readable writing. The average of its weights takes no time worth
-/// counting, but gets better so evenly that all rounds are usually needed.
+/// counting, but gets better so evenly that all rounds were needed in the test
+/// `it_learns_another_hand`.
 const JUDGE_TIME: f64 = 0.4;
 const READER_TIME: f64 = 0.4;
 const LIMIT_TIME: f64 = 0.2;

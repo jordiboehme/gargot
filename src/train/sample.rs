@@ -252,6 +252,28 @@ mod tests {
         assert_eq!(at[lifts[1]], raw(399));
     }
 
+    /// 45 strokes of 4 points, 180 for the 100 that are wanted. The ends stay,
+    /// and as many of the middle points as if it were one long stroke.
+    #[test]
+    fn many_strokes_are_thinned_together() {
+        let strokes: Vec<_> = (0..45).map(|i| wave(4 * i, 4)).collect();
+        let line = prepare(&tiny(), &sample("abca", strokes.clone())).unwrap();
+        let middle = line.points.len() - 2 * 45;
+        assert!(middle.abs_diff(2 * 45 * 100 / 180) <= 1, "{middle}");
+
+        let at = positions(&line);
+        let ends = line.points.iter().map(|p| p[2] == 1.0);
+        let points: Vec<_> = at.iter().map(|p| p.map(f64::from)).zip(ends).collect();
+        let found: Vec<_> = points.split_inclusive(|(_, end)| *end).collect();
+        assert_eq!(found.len(), 45);
+        for (found, stroke) in found.iter().zip(&strokes) {
+            assert_eq!(
+                (found[0].0, found[found.len() - 1].0),
+                (stroke[0], stroke[3])
+            );
+        }
+    }
+
     #[test]
     fn slow_places_stay_dense() {
         // 100 points close together, then 100 points far apart.
