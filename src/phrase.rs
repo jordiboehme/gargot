@@ -143,7 +143,7 @@ fn frame(m: &Model) -> (Vec<usize>, Vec<usize>) {
 }
 
 /// The numbers of the letters, when the model knows all.
-fn numbers(m: &Model, text: &str) -> Option<Vec<usize>> {
+pub(crate) fn numbers(m: &Model, text: &str) -> Option<Vec<usize>> {
     let number = |c| m.alphabet().iter().position(|a| *a == c);
     text.chars().map(number).collect()
 }

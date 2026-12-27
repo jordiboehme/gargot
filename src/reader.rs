@@ -84,7 +84,11 @@ fn input(ink: &Ink) -> Vec<f32> {
 /// For every point of each ink the log probability of each class: 0 is "no
 /// letter here", then the letters of the alphabet. `None` when `cancel` was
 /// set meanwhile.
-fn log_probs(m: &Model, inks: &[&Ink], cancel: &AtomicBool) -> Option<Vec<Vec<Vec<f32>>>> {
+pub(crate) fn log_probs(
+    m: &Model,
+    inks: &[&Ink],
+    cancel: &AtomicBool,
+) -> Option<Vec<Vec<Vec<f32>>>> {
     // The longest first: those that still go on are always the first rows.
     let mut order: Vec<usize> = (0..inks.len()).collect();
     order.sort_by_key(|i| std::cmp::Reverse(inks[*i].points.len()));
@@ -172,7 +176,7 @@ fn sources(lattice: &[usize], i: usize) -> impl Iterator<Item = usize> {
 }
 
 /// The CTC loss of `text`, per letter.
-fn score(log_probs: &[Vec<f32>], text: &[usize]) -> f32 {
+pub(crate) fn score(log_probs: &[Vec<f32>], text: &[usize]) -> f32 {
     let lattice = lattice(text);
     let mut now = vec![f32::NEG_INFINITY; lattice.len()];
     for (t, p) in log_probs.iter().enumerate() {

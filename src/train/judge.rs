@@ -1,0 +1,388 @@
+//! Which lines have the right text: the reader scores the ink of each line
+//! against its own text and against wrong ones.
+
+use super::sample::{Prepared, Scale, prepare};
+use super::{Sample, Skip, TrainError};
+use crate::control::Control;
+use crate::measure::WORDS;
+use crate::model::Model;
+use crate::phrase::numbers;
+use crate::reader::{log_probs, score};
+use crate::rounds::in_parallel;
+use crate::writer::{Ink, InkPoint};
+
+/// Against how many wrong texts each line is read.
+const WRONG: usize = 24;
+/// How many lines go through the reader side by side.
+const TOGETHER: usize = 4;
+
+/// What to do with a sample.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// The text is right: learn from it.
+    Use,
+    /// It may be right: a person should look at it.
+    Ask,
+    /// The text does not belong to the ink.
+    Drop,
+    /// It cannot be learned from at all.
+    Skip(Skip),
+}
+
+/// How one sample reads. Lower numbers are better.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Judgement {
+    /// The CTC loss per letter of the text. Infinite when the ink cannot
+    /// hold the text, and for a skipped sample.
+    pub score: f32,
+    /// The lowest loss per letter among the wrong texts. Infinite when there
+    /// was none, and for a skipped sample.
+    pub wrong: f32,
+    /// What to do with the sample.
+    pub verdict: Verdict,
+}
+
+/// When a text counts as right.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    /// The score is below this.
+    score: f32,
+    /// The score is below this share of the best wrong one.
+    share: f32,
+}
+
+impl Limits {
+    /// For a reader that has not learned from this person.
+    pub(crate) const FIRST: Limits = Limits {
+        score: 2.0,
+        share: 0.7,
+    };
+    /// For a reader that has learned from this person.
+    #[expect(dead_code, reason = "only the second look at the lines uses it")]
+    pub(crate) const AGAIN: Limits = Limits {
+        score: 1.0,
+        share: 0.4,
+    };
+
+    fn verdict(self, score: f32, wrong: f32) -> Verdict {
+        if !score.is_finite() || wrong <= score {
+            Verdict::Drop
+        } else if score < self.score && score < self.share * wrong {
+            Verdict::Use
+        } else {
+            Verdict::Ask
+        }
+    }
+}
+
+/// The texts `right` is compared with: up to `WRONG` different ones, from
+/// `others` first and then from `words`, the nearest in length first.
+fn wrong_texts<'a>(
+    right: &[usize],
+    others: &[&'a [usize]],
+    words: &[&'a [usize]],
+) -> Vec<&'a [usize]> {
+    let mut wrong = Vec::new();
+    for texts in [others, words] {
+        let mut texts = texts.to_vec();
+        texts.sort_by_key(|text| text.len().abs_diff(right.len()));
+        for text in texts {
+            if wrong.len() < WRONG && text != right && !wrong.contains(&text) {
+                wrong.push(text);
+            }
+        }
+    }
+    wrong
+}
+
+/// The line as the reader takes it, with its steps on `scale`.
+fn ink(line: &Prepared, scale: &Scale) -> Ink {
+    let point = |p: &[f32; 3]| InkPoint {
+        dx: p[0],
+        dy: p[1],
+        lift: p[2] > 0.5,
+        letter: 0,
+    };
+    Ink {
+        points: scale.normal(line).iter().map(point).collect(),
+    }
+}
+
+/// Judges each line with the reader of `m`, against the texts of the other
+/// lines. Adds one step to `control` for each line.
+pub(crate) fn judge_lines(
+    m: &Model,
+    lines: &[&Prepared],
+    limits: Limits,
+    control: &Control,
+) -> Result<Vec<Judgement>, TrainError> {
+    if control.is_cancelled() {
+        return Err(TrainError::Cancelled);
+    }
+    // The unit of the strokes is unknown, so not the scale of the model.
+    let scale = Scale::of(lines);
+    let texts: Vec<&[usize]> = lines.iter().map(|line| &line.text[..]).collect();
+    // Words the model cannot write are left out.
+    let words: Vec<Vec<usize>> = WORDS.iter().filter_map(|w| numbers(m, w)).collect();
+    let words: Vec<&[usize]> = words.iter().map(Vec::as_slice).collect();
+    let some = |i: usize| {
+        let range = i * TOGETHER..lines.len().min((i + 1) * TOGETHER);
+        let inks: Vec<Ink> = lines[range.clone()]
+            .iter()
+            .map(|line| ink(line, &scale))
+            .collect();
+        let inks: Vec<&Ink> = inks.iter().collect();
+        let all = log_probs(m, &inks, &control.stop)?;
+        let judged = texts[range].iter().zip(all).map(|(right, log_probs)| {
+            let own = score(&log_probs, right);
+            let wrong = wrong_texts(right, &texts, &words)
+                .into_iter()
+                .map(|text| score(&log_probs, text))
+                .fold(f32::INFINITY, f32::min);
+            control.add(1);
+            Judgement {
+                score: own,
+                wrong,
+                verdict: limits.verdict(own, wrong),
+            }
+        });
+        Some(judged.collect::<Vec<_>>())
+    };
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let groups = lines.len().div_ceil(TOGETHER);
+    let all: Option<Vec<_>> = in_parallel(0..groups, threads, &some).into_iter().collect();
+    Ok(all.ok_or(TrainError::Cancelled)?.concat())
+}
+
+impl Model {
+    /// Says for each sample whether its text is what the ink says, in the
+    /// order of the samples. It can take a while; `control` tells another
+    /// thread how far it is, and stops it.
+    pub fn judge(
+        &self,
+        samples: &[Sample],
+        control: &Control,
+    ) -> Result<Vec<Judgement>, TrainError> {
+        let prepared: Vec<_> = samples.iter().map(|s| prepare(self, s)).collect();
+        let lines: Vec<&Prepared> = prepared.iter().flatten().collect();
+        control.start(lines.len());
+        let mut judged = judge_lines(self, &lines, Limits::FIRST, control)?.into_iter();
+        control.finish();
+        let in_place = prepared.into_iter().map(|line| match line {
+            Ok(_) => judged.next().expect("one for each line"),
+            Err(skip) => Judgement {
+                score: f32::INFINITY,
+                wrong: f32::INFINITY,
+                verdict: Verdict::Skip(skip),
+            },
+        });
+        Ok(in_place.collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::line::Options;
+    use crate::reader::read_as;
+    use crate::testing::{real_model, tiny};
+
+    fn sample(text: &str, points: usize) -> Sample {
+        let at = |i: usize| [i as f64, (i % 7) as f64];
+        Sample {
+            text: text.into(),
+            strokes: vec![(0..points).map(at).collect()],
+        }
+    }
+
+    fn judge(samples: &[Sample]) -> Vec<Judgement> {
+        let control = Control::new();
+        let found = tiny().judge(samples, &control).unwrap();
+        assert_eq!(control.progress(), 1.0);
+        found
+    }
+
+    #[test]
+    fn verdicts_follow_the_limits() {
+        for (score, wrong, verdict) in [
+            (0.5, 7.0, Verdict::Use),
+            (1.9, 2.0, Verdict::Ask),
+            (3.0, 7.0, Verdict::Ask),
+            (5.0, 4.0, Verdict::Drop),
+            (4.0, 4.0, Verdict::Drop),
+            (f32::INFINITY, 4.0, Verdict::Drop),
+            (f32::INFINITY, f32::INFINITY, Verdict::Drop),
+            (f32::NAN, 4.0, Verdict::Drop),
+            (0.5, f32::INFINITY, Verdict::Use),
+        ] {
+            let found = Limits::FIRST.verdict(score, wrong);
+            assert_eq!(found, verdict, "{score} {wrong}");
+        }
+    }
+
+    #[test]
+    fn wrong_texts_are_like_the_right_one() {
+        // Texts of 1 to 40 letters, each twice, and the right one among them.
+        let texts: Vec<Vec<usize>> = (1..=40).map(|n| vec![1; n]).collect();
+        let others: Vec<&[usize]> = texts.iter().chain(&texts).map(Vec::as_slice).collect();
+        let right = &texts[19][..];
+        let words: [&[usize]; 1] = [&[2; 20]];
+        let found = wrong_texts(right, &others, &words);
+        let mut lengths: Vec<usize> = found.iter().map(|t| t.len()).collect();
+        lengths.sort();
+        let nearest: Vec<usize> = (8..20).chain(21..33).collect();
+        assert_eq!(lengths, nearest);
+        assert!(found.iter().all(|t| t[0] == 1));
+    }
+
+    #[test]
+    fn words_fill_up_when_other_texts_are_few() {
+        let words: Vec<Vec<usize>> = (1..=30).map(|n| vec![2; n]).collect();
+        let words: Vec<&[usize]> = words.iter().map(Vec::as_slice).collect();
+        let others: [&[usize]; 3] = [&[1; 50], &[3; 5], &[2; 4]];
+        let found = wrong_texts(&[3; 5], &others, &words);
+        assert_eq!(found.len(), WRONG);
+        assert_eq!(found[..2], [&[2; 4][..], &[1; 50]]);
+        // The word that is one of the other texts counts once.
+        assert_eq!(found.iter().filter(|t| **t == [2; 4]).count(), 1);
+        assert_eq!(found[2], [2; 5]);
+        assert!(!found.contains(&&[3; 5][..]));
+    }
+
+    #[test]
+    fn every_line_is_read_against_the_other_texts() {
+        let m = tiny();
+        let samples = [
+            sample("abca", 40),
+            sample("cab.", 90),
+            sample("bbbbbb", 70),
+            sample("a.a.a", 60),
+            sample("ccab", 30),
+            sample("abab abab", 120),
+        ];
+        let found = judge(&samples);
+        assert_eq!(found.len(), samples.len());
+        // All lines of a call have one scale.
+        let lines: Vec<_> = samples.iter().map(|s| prepare(&m, s).unwrap()).collect();
+        let scale = Scale::of(&lines.iter().collect::<Vec<_>>());
+        for (i, (line, found)) in lines.iter().zip(&found).enumerate() {
+            let ink = ink(line, &scale);
+            let texts: Vec<Vec<usize>> = lines.iter().map(|l| l.text.clone()).collect();
+            let mut scores = read_as(&m, &ink, &texts, &Control::new().stop).unwrap();
+            let own = scores.remove(i);
+            let best = scores.into_iter().fold(f32::INFINITY, f32::min);
+            assert_eq!((found.score, found.wrong), (own, best), "{i}");
+            assert_eq!(found.verdict, Limits::FIRST.verdict(own, best), "{i}");
+        }
+    }
+
+    #[test]
+    fn skipped_samples_keep_their_place() {
+        let samples = [sample("ab", 40), sample("abca", 40), sample("abca", 0)];
+        let found = judge(&samples);
+        let skip = |skip| Judgement {
+            score: f32::INFINITY,
+            wrong: f32::INFINITY,
+            verdict: Verdict::Skip(skip),
+        };
+        assert_eq!(found[0], skip(Skip::TooShort));
+        assert_eq!(found[2], skip(Skip::NoInk));
+        assert!(found[1].score.is_finite());
+    }
+
+    #[test]
+    fn a_line_with_fewer_points_than_letters_is_dropped() {
+        let found = judge(&[sample("abcabc", 3), sample("cab.", 60)]);
+        assert_eq!(found[0].score, f32::INFINITY);
+        assert_eq!(found[0].verdict, Verdict::Drop);
+    }
+
+    #[test]
+    fn very_few_samples_work() {
+        assert_eq!(judge(&[]), []);
+        assert_eq!(judge(&[sample("abca", 40)]).len(), 1);
+        // No other text, and the tiny model cannot write any word.
+        let same = judge(&vec![sample("abca", 40); 9]);
+        assert_eq!(same.len(), 9);
+        assert!(same.iter().all(|j| j.wrong == f32::INFINITY));
+        assert!(same.iter().all(|j| *j == same[0]));
+        assert_eq!(judge(&[sample("ab", 40)]).len(), 1);
+    }
+
+    #[test]
+    fn judging_can_be_cancelled() {
+        let control = Control::new();
+        control.cancel();
+        for samples in [&[sample("abca", 40)][..], &[]] {
+            let found = tiny().judge(samples, &control);
+            assert_eq!(found, Err(TrainError::Cancelled));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the real model"]
+    fn swapped_texts_are_not_used() {
+        let (m, _) = real_model();
+        let subjects = ["The old miller", "My sister", "A small dog", "Our teacher"];
+        let deeds = [
+            "opens the door",
+            "reads a long book",
+            "waits for the bus",
+            "likes green apples",
+            "sings every night",
+            "paints the fence",
+            "counts the stars",
+            "bakes fresh bread",
+            "writes to a friend",
+            "walks by the river",
+        ];
+        let texts = subjects
+            .iter()
+            .flat_map(|s| deeds.iter().map(move |d| format!("{s} {d}")));
+        let mut samples: Vec<Sample> = texts
+            .enumerate()
+            .map(|(seed, text)| {
+                let options = Options::default().seed(seed as u64);
+                let line = m.write(&text, &options, &Control::new()).unwrap();
+                Sample {
+                    text,
+                    strokes: line.strokes,
+                }
+            })
+            .collect();
+        assert_eq!(samples.len(), 40);
+        // Each of every fourth line gets the text of the next of them.
+        let swapped: Vec<usize> = (0..40).step_by(4).collect();
+        let first = samples[0].text.clone();
+        for pair in swapped.windows(2) {
+            samples[pair[0]].text = samples[pair[1]].text.clone();
+        }
+        samples[swapped[9]].text = first;
+
+        let started = std::time::Instant::now();
+        let found = m.judge(&samples, &Control::new()).unwrap();
+        println!("judged in {:?}", started.elapsed());
+        let (mut wrong_used, mut right_used) = (0, 0);
+        for (i, (s, j)) in samples.iter().zip(&found).enumerate() {
+            let is_swapped = swapped.contains(&i);
+            println!(
+                "{i:2} {} {:6.3} {:6.3} {:?} {}",
+                if is_swapped { "swapped" } else { "       " },
+                j.score,
+                j.wrong,
+                j.verdict,
+                s.text
+            );
+            if j.verdict == Verdict::Use {
+                if is_swapped {
+                    wrong_used += 1;
+                } else {
+                    right_used += 1;
+                }
+            }
+        }
+        println!("used: {right_used} of 30 right, {wrong_used} of 10 swapped");
+        assert_eq!(wrong_used, 0);
+        assert!(right_used >= 25, "{right_used}");
+    }
+}

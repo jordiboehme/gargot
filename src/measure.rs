@@ -7,7 +7,7 @@ use crate::reader::PASS;
 use crate::rounds::in_parallel;
 
 /// Words with the letters that are measured, as people write them.
-const WORDS: [&str; 40] = [
+pub(crate) const WORDS: [&str; 40] = [
     "Hello", "Time", "Every", "Life", "Index", "Fun", "Hand", "Tax", "Eleven", "Lemon", "Iron",
     "Five", "Home", "Taxi", "Extra", "Linen", "Inn", "Fox", "Human", "Tunnel", "Exam", "Lunar",
     "Item", "Famous", "Heaven", "Twin", "Enough", "Lawn", "Ivory", "Forum", "number", "summer",
