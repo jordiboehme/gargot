@@ -32,7 +32,7 @@ pub fn practice(samples: &[Sample], count: usize) -> Vec<&'static str> {
 /// As [`practice`], with the sentences of `pool` and what is there already.
 /// Each time the sentence that adds most to the letters below [`ENOUGH`] is
 /// taken, and when none adds anything, the one with most of the letters that
-/// are rarest then.
+/// are rarest then among those the sentences left hold.
 fn choose<'a>(pool: &[&'a str], mut have: Counts, count: usize) -> Vec<&'a str> {
     let mut left: Vec<(&str, Counts)> = pool.iter().map(|s| (*s, counts(s))).collect();
     let mut chosen = Vec::new();
@@ -41,7 +41,11 @@ fn choose<'a>(pool: &[&'a str], mut have: Counts, count: usize) -> Vec<&'a str> 
         let adds = |one: &Counts| one.iter().zip(&missing).map(|(n, m)| n.min(m)).sum();
         let mut best = first_best(&left, adds);
         if adds(&left[best].1) == 0 {
-            let rarest = have.into_iter().min().unwrap_or(0);
+            // Of the letters that a sentence left to choose holds: else one
+            // that none holds would make every score 0.
+            let held = |i: &usize| left.iter().any(|(_, one)| one[*i] > 0);
+            let places = (0..LETTERS.len()).filter(held);
+            let rarest = places.map(|i| have[i]).min().unwrap_or(0);
             let rare = |one: &Counts| {
                 let of_them = one.iter().zip(&have).filter(|(_, n)| **n == rarest);
                 of_them.map(|(n, _)| n).sum()
@@ -173,6 +177,15 @@ mod tests {
         have[3] = ENOUGH;
         // First c and d are rarest. "ddd" holds 3 of them, then c is.
         assert_eq!(choose(&pool, have, 3), ["ddd", "cc", "c d"]);
+    }
+
+    #[test]
+    fn a_rare_letter_that_no_sentence_holds_is_passed_over() {
+        let pool = ["ab", "cc", "dd"];
+        let mut have = [ENOUGH + 5; LETTERS.len()];
+        have[25] = 0; // z
+        have[3] = ENOUGH; // d
+        assert_eq!(choose(&pool, have, 1), ["dd"]);
     }
 
     #[test]
