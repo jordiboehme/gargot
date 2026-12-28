@@ -111,10 +111,17 @@ pub(crate) fn remove_locked(data: &Path, name: &str, _lock: &WriteLock) -> Resul
         })?;
     }
     let left = tombstones(data, Some(name))?;
+    // All of them are tried: one that is stuck must not keep the others.
+    let mut first = None;
     for path in &left {
-        delete(path).map_err(io_err(path))?;
+        if let Err(e) = delete(path) {
+            first.get_or_insert(io_err(path)(e));
+        }
     }
-    Ok(there || !left.is_empty())
+    match first {
+        Some(e) => Err(e),
+        None => Ok(there || !left.is_empty()),
+    }
 }
 
 /// Whether Windows refused to rename a folder because it is in use. An open file in it gives
@@ -349,6 +356,50 @@ mod tests {
         mode(&left[0].join("sub"), 0o755);
         assert!(remove(data.path(), "anna").unwrap());
         assert!(!has_leftover(data.path(), "anna").unwrap());
+    }
+
+    /// The order of the leftovers is by chance, so it is tried more than once.
+    fn assert_only_the_stuck_one_is_left(data: &Path, stuck: &Path) {
+        for _ in 0..8 {
+            add(data, "anna");
+            assert!(matches!(
+                remove(data, "anna"),
+                Err(Error::Io { path, .. }) if path == stuck
+            ));
+            assert_eq!(tombstones(data, Some("anna")).unwrap(), [stuck]);
+            assert!(!exists(data, "anna").unwrap());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_leftover_does_not_keep_the_new_removal() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let stuck = add(data.path(), ".removed-anna-0123456789abcdef");
+        let mode = |mode| fs::set_permissions(&stuck, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        if fs::write(stuck.join("probe"), "").is_ok() {
+            eprintln!("skipped: running as root, a read-only folder can be written");
+            return;
+        }
+        assert_only_the_stuck_one_is_left(data.path(), &stuck);
+        mode(0o755);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stuck_leftover_does_not_keep_the_new_removal() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let data = tempfile::tempdir().unwrap();
+        let stuck = add(data.path(), ".removed-anna-0123456789abcdef");
+        let _open = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(stuck.join("mine.fchw"))
+            .unwrap();
+        assert_only_the_stuck_one_is_left(data.path(), &stuck);
     }
 
     #[test]

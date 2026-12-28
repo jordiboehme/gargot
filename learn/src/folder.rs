@@ -269,7 +269,9 @@ impl HandFolder {
     /// Remove the folder of this name with everything in it. Refused while a learning runs, and
     /// on Windows with [`Error::Busy`] while another program or another [`HandFolder`] uses the
     /// folder; then nothing was changed and this one works on. After a delete this one and its
-    /// clones write nothing any more: each write is [`Error::Gone`].
+    /// clones write nothing any more: each write is [`Error::Gone`]. This is so too when there was
+    /// nothing to remove, and when the lock file cannot be opened again after a refused delete:
+    /// then it is not sure whose folder it is.
     pub fn delete(&self) -> Result<(), Error> {
         self.delete_with(|lock| remove::remove_locked(&self.data, &self.name, lock))
     }
@@ -278,8 +280,13 @@ impl HandFolder {
         &self,
         remove: impl FnOnce(&WriteLock) -> Result<bool, Error>,
     ) -> Result<(), Error> {
-        if !self.exists()? && !self.has_stored()? {
-            return Ok(());
+        {
+            // Held for both, so that no clone makes the folder in between.
+            let mut claim = self.claim_write();
+            if !self.exists()? && !remove::has_leftover(&self.data, &self.name)? {
+                *claim = Claim::Gone;
+                return Ok(());
+            }
         }
         let lock = self.write_lock()?;
         let mut claim = self.claim_write();
@@ -1102,6 +1109,24 @@ mod tests {
         assert!(!hand.dir.exists());
     }
 
+    #[test]
+    fn a_delete_that_finds_nothing_is_the_end_too() {
+        let (data, a) = setup();
+        let b = HandFolder::at(data.path(), "anna").unwrap();
+        fs::create_dir_all(&a.dir).unwrap();
+        a.delete().unwrap();
+        b.delete().unwrap();
+        for (name, result) in writes(&b) {
+            assert!(matches!(result, Err(Error::Gone)), "{name}");
+        }
+        assert!(!b.dir.exists());
+        // Also without a folder of anybody, and nothing is created.
+        let (data, hand) = setup();
+        hand.delete().unwrap();
+        assert!(matches!(hand.claim(), Err(Error::Gone)));
+        assert_eq!(fs::read_dir(data.path()).unwrap().count(), 0);
+    }
+
     /// What Windows says when another program has the folder open.
     fn refuse(hand: &HandFolder) -> Result<bool, Error> {
         Err(Error::Busy {
@@ -1179,6 +1204,36 @@ mod tests {
                 reads.wait();
                 hand.delete().unwrap();
             });
+        }
+    }
+
+    #[test]
+    fn a_writing_clone_never_brings_the_folder_back() {
+        for _ in 0..10 {
+            let (_data, hand) = setup();
+            hand.claim().unwrap();
+            let clone = hand.clone();
+            let writes = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    writes.wait();
+                    for i in 0.. {
+                        let written = match i % 3 {
+                            0 => clone.answer("a", text("b")),
+                            1 => clone.save_look(&json!(i)),
+                            _ => clone.keep_model(b"one"),
+                        };
+                        match written {
+                            Ok(()) => {}
+                            Err(Error::Gone) => break,
+                            Err(e) => panic!("write {i}: {e}"),
+                        }
+                    }
+                });
+                writes.wait();
+                hand.delete().unwrap();
+            });
+            assert!(!hand.dir.exists() && !hand.has_stored().unwrap());
         }
     }
 
