@@ -60,7 +60,7 @@ pub enum Error {
         path: PathBuf,
     },
     /// The folder that this process began with was deleted.
-    #[error("The handwriting data was deleted meanwhile. Nothing was saved. Start again.")]
+    #[error("The handwriting data was deleted meanwhile. Nothing was changed. Start again.")]
     Gone,
     /// The bytes of the base model have another size, SHA-256 or content than the pinned file.
     #[cfg(feature = "learn")]
