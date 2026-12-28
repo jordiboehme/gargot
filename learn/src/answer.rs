@@ -9,8 +9,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Answer {
+    /// The right text of the line.
     Text(String),
-    /// `{"leaveOut": true}`
+    /// Do not learn from the line. As JSON `{"leaveOut": true}`.
     #[serde(serialize_with = "write_true", deserialize_with = "read_true")]
     LeaveOut,
 }

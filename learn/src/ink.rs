@@ -6,9 +6,13 @@ pub type Stroke = Vec<[f64; 2]>;
 /// A box on a page in page pixels, y down.
 #[derive(Debug, Clone, Copy)]
 pub struct Area {
+    /// The left edge.
     pub x0: f64,
+    /// The top edge.
     pub y0: f64,
+    /// The right edge.
     pub x1: f64,
+    /// The bottom edge.
     pub y1: f64,
 }
 
@@ -16,7 +20,9 @@ pub struct Area {
 ///
 /// It has no `Debug`: texts and strokes must not reach a log.
 pub struct Pair {
+    /// What the line says.
     pub text: String,
+    /// Its strokes.
     pub strokes: Vec<Stroke>,
 }
 

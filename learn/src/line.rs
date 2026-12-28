@@ -14,6 +14,7 @@ use crate::{Answer, Stroke};
 pub struct Line {
     /// The [`line_id`] of its strokes.
     pub id: String,
+    /// What the line says, as it was read.
     pub text: String,
     /// The title of its note. Empty without notes.
     pub note: String,
@@ -52,10 +53,12 @@ pub fn line_id(strokes: &[Stroke]) -> String {
             hash.update((*v as f32).to_le_bytes());
         }
     }
-    hash.finalize()[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex(&hash.finalize()[..8])
+}
+
+/// `bytes` in lowercase hex.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// What the lines are good for. `good`, `ask` and `left_out` together are all lines.

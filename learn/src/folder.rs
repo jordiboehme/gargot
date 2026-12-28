@@ -162,6 +162,7 @@ impl HandFolder {
         )
     }
 
+    /// The look that was saved last.
     pub fn look(&self) -> Result<Option<serde_json::Value>, Error> {
         let file: Option<LookFile> = self.read_json(LOOK)?;
         Ok(file.map(|f| f.look))
