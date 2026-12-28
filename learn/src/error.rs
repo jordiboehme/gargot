@@ -34,6 +34,9 @@ pub enum Error {
     /// A link in place of `<data>/hand` or of the folder of a name. It is never followed.
     #[error("{path} is a link, not a folder. Nothing was changed. Remove the link and try again.")]
     Link { path: PathBuf },
+    /// Only on Windows, which renames no folder that has an open file in it.
+    #[error("Another program uses {path}. Nothing was changed. Try again.")]
+    Busy { path: PathBuf },
     /// The folder that this process began with was deleted.
     #[error("The handwriting data was deleted meanwhile. Nothing was saved. Start again.")]
     Gone,

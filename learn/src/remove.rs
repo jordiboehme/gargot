@@ -1,7 +1,7 @@
 //! `<data>/hand/<name>`: its write lock and its removal.
 //!
 //! A symlink in place of `hand` or of `hand/<name>` is never followed: what it points to is
-//! not ours.
+//! not ours. On Windows a junction counts as one too.
 
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
@@ -83,6 +83,9 @@ fn is_there(path: &Path) -> Result<Option<std::fs::Metadata>, Error> {
 /// Remove `<data>/hand/<name>` with everything in it, also while a learning runs: that one
 /// finds its folder gone and writes nothing. Creates nothing when there is nothing to remove.
 /// Returns whether there was something.
+///
+/// Windows refuses this with [`Error::Busy`] while a file of the folder is open, by another
+/// program or by a [`HandFolder`](crate::HandFolder) of this one. Then nothing was changed.
 pub fn remove(data: &Path, name: &str) -> Result<bool, Error> {
     if !exists(data, name)? && !has_leftover(data, name)? {
         return Ok(false);
@@ -101,13 +104,31 @@ pub(crate) fn remove_locked(data: &Path, name: &str, _lock: &WriteLock) -> Resul
         // Its keys are random.
         let random = RandomState::new().hash_one(());
         let tombstone = format!("{TOMBSTONE_PREFIX}{name}-{random:016x}");
-        rename_durable(&root.join(name), &root.join(tombstone))?;
+        let dir = root.join(name);
+        rename_durable(&dir, &root.join(tombstone)).map_err(|e| match e {
+            Error::Io { source, .. } if is_in_use(&source) => Error::Busy { path: dir },
+            e => e,
+        })?;
     }
     let left = tombstones(data, Some(name))?;
     for path in &left {
         delete(path).map_err(io_err(path))?;
     }
     Ok(there || !left.is_empty())
+}
+
+/// Whether Windows refused to rename a folder because it is in use. An open file in it gives
+/// "access denied", as missing rights do: the two cannot be told apart. An open folder that
+/// must not be deleted, like the current folder of a shell, gives a sharing violation.
+fn is_in_use(e: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    // Elsewhere these numbers are other errors.
+    cfg!(windows)
+        && matches!(
+            e.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        )
 }
 
 /// Whether a removal of `name` was not finished.
@@ -164,6 +185,11 @@ fn tombstone_of(file_name: &str) -> Option<&str> {
 fn delete(path: &Path) -> std::io::Result<()> {
     let deleted = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        // A link to a folder. This removes only the link.
+        #[cfg(windows)]
+        Ok(meta) if std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type()) => {
+            std::fs::remove_dir(path)
+        }
         Ok(_) => std::fs::remove_file(path),
         Err(e) => Err(e),
     };
@@ -176,6 +202,7 @@ fn delete(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::link_dir;
     use std::fs;
 
     fn add(data: &Path, name: &str) -> PathBuf {
@@ -241,17 +268,60 @@ mod tests {
         assert!(!other.exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_link_in_the_folder_is_removed_and_not_followed() {
         let data = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let kept = add(outside.path(), "kept");
         let dir = add(data.path(), "anna");
-        std::os::unix::fs::symlink(&kept, dir.join("link")).unwrap();
+        link_dir(&kept, &dir.join("link"));
         assert!(remove(data.path(), "anna").unwrap());
         assert!(!dir.exists());
         assert!(kept.join("mine.fchw").is_file());
+    }
+
+    /// A link with the name of a leftover goes, what it points to stays.
+    #[test]
+    fn a_link_in_place_of_a_leftover_is_removed_and_not_followed() {
+        let data = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = add(outside.path(), "kept");
+        add(data.path(), "anna");
+        let left = data.path().join(HAND_DIR);
+        let left = left.join(".removed-anna-0123456789abcdef");
+        link_dir(&kept, &left);
+        assert!(remove(data.path(), "anna").unwrap());
+        assert!(!left.is_symlink());
+        assert!(kept.join("mine.fchw").is_file());
+    }
+
+    /// A file that another program has open and does not let anybody delete. It is in the
+    /// leftover of an earlier removal: in the folder itself it would stop the rename already.
+    #[cfg(windows)]
+    #[test]
+    fn a_removal_that_cannot_be_finished_is_an_error_until_it_is() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let data = tempfile::tempdir().unwrap();
+        let left = add(data.path(), ".removed-anna-0123456789abcdef");
+        let open = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(left.join("mine.fchw"))
+            .unwrap();
+        add(data.path(), "anna");
+        assert!(matches!(
+            remove(data.path(), "anna"),
+            Err(Error::Io { path, .. }) if path == left
+        ));
+        // Its name is free at once.
+        assert!(!exists(data.path(), "anna").unwrap());
+        assert!(remove(data.path(), "anna").is_err());
+        assert_eq!(sweep(data.path()).len(), 1);
+        assert!(left.is_dir());
+        drop(open);
+        assert!(remove(data.path(), "anna").unwrap());
+        assert!(!has_leftover(data.path(), "anna").unwrap());
     }
 
     #[cfg(unix)]

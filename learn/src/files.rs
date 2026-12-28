@@ -21,9 +21,7 @@ pub(crate) fn create_dirs_below(base: &Path, dir: &Path) -> std::io::Result<()> 
         let parent = cur.clone();
         cur.push(part);
         match std::fs::create_dir(&cur) {
-            Ok(()) => {
-                std::fs::File::open(&parent)?.sync_all()?;
-            }
+            Ok(()) => sync_dir(&parent)?,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && cur.is_dir() => {}
             Err(e) => return Err(e),
         }
@@ -34,12 +32,12 @@ pub(crate) fn create_dirs_below(base: &Path, dir: &Path) -> std::io::Result<()> 
 /// Flush a folder's entries (a created or renamed file) to disk. A no-op where a folder cannot be
 /// opened for this (non-Unix).
 pub(crate) fn fsync_dir(dir: &Path) -> Result<(), Error> {
+    sync_dir(dir).map_err(io_err(dir))
+}
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    {
-        std::fs::File::open(dir)
-            .and_then(|f| f.sync_all())
-            .map_err(io_err(dir))?;
-    }
+    std::fs::File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -59,10 +57,23 @@ pub(crate) fn is_same_file(file: &std::fs::File, path: &Path) -> std::io::Result
     }
 }
 
-/// Here the check is weaker: it sees a missing path, not a file that was replaced.
-#[cfg(not(unix))]
-pub(crate) fn is_same_file(_file: &std::fs::File, path: &Path) -> std::io::Result<Option<bool>> {
-    Ok(path.exists().then_some(true))
+/// As above, with the number of the file on its volume. Windows can give the number to another
+/// file once a file is gone and closed, so both are open while they are compared.
+#[cfg(windows)]
+pub(crate) fn is_same_file(file: &std::fs::File, path: &Path) -> std::io::Result<Option<bool>> {
+    use same_file::Handle;
+    let open = Handle::from_file(file.try_clone()?)?;
+    match Handle::from_path(path) {
+        Ok(now) => Ok(Some(open == now)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Without an answer nothing is written.
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn is_same_file(_file: &std::fs::File, _path: &Path) -> std::io::Result<Option<bool>> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// Rename `from` to `to`, then fsync the folder of `to` and, when it is another one, the folder
@@ -110,6 +121,7 @@ pub(crate) fn write_atomic_in(path: &Path, bytes: &[u8], private: bool) -> Resul
         }
         f.write_all(bytes)?;
         f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp, path)
     };
     let _ = private;
@@ -120,9 +132,42 @@ pub(crate) fn write_atomic_in(path: &Path, bytes: &[u8], private: bool) -> Resul
     fsync_dir(dir)
 }
 
+/// A link to a folder. On Windows a junction: it needs no rights.
+#[cfg(test)]
+pub(crate) fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_was_made_again_is_another_file() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("f");
+        let write = || std::fs::write(&path, "").unwrap();
+        write();
+        let first = std::fs::File::open(&path).unwrap();
+        assert_eq!(is_same_file(&first, &path).unwrap(), Some(true));
+        // Another handle and other bytes do not make another file.
+        std::fs::write(&path, "more").unwrap();
+        assert_eq!(is_same_file(&first, &path).unwrap(), Some(true));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(is_same_file(&first, &path).unwrap(), None);
+        write();
+        assert_eq!(is_same_file(&first, &path).unwrap(), Some(false));
+    }
 
     #[test]
     fn create_dirs_below_creates_the_missing_levels_but_never_the_base() {

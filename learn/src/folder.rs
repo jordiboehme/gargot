@@ -13,12 +13,17 @@
 //! the same name. So the first write of a [`HandFolder`], or
 //! [`HandFolder::claim`], keeps the lock file of the folder open. Each later write checks under
 //! the write lock that the folder still has this very file, else it is [`Error::Gone`].
+//!
+//! Windows renames no folder that has an open file in it, and a removal starts with a rename. So
+//! there a removal is [`Error::Busy`] while another [`HandFolder`] has written, or while anybody
+//! reads a file of the folder. A [`HandFolder`] and its clones never stand in their own way:
+//! [`HandFolder::delete`] closes their lock file and waits for their reads.
 
 use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -65,8 +70,21 @@ pub struct HandFolder {
     root: PathBuf,
     /// `<data>/hand/<name>`
     dir: PathBuf,
+    /// Shared by all clones. Who reads a file without the write lock holds this for reading, so
+    /// that `delete` finds no file open. Who needs both takes the write lock first.
+    claim: Arc<RwLock<Claim>>,
+}
+
+/// The folder that a [`HandFolder`] and its clones write into.
+#[derive(Debug, Default)]
+enum Claim {
+    /// No write yet: the next one takes the folder that is there then.
+    #[default]
+    Nothing,
     /// The lock file of the folder that the first write found or made.
-    claimed: Arc<OnceLock<File>>,
+    Open(File),
+    /// The folder was deleted from here. Nothing is written any more.
+    Gone,
 }
 
 /// Held by the one learning of a name. It is free again when this is dropped or the
@@ -88,7 +106,7 @@ impl HandFolder {
             name: name.to_string(),
             dir: root.join(name),
             root,
-            claimed: Arc::default(),
+            claim: Arc::default(),
         })
     }
 
@@ -156,6 +174,7 @@ impl HandFolder {
 
     /// Whether there is a [`model`](Self::model), without reading it.
     pub fn has_model(&self) -> bool {
+        let _open = self.claim_read();
         matches!(self.exists(), Ok(true)) && self.path(MINE).is_file()
     }
 
@@ -188,6 +207,7 @@ impl HandFolder {
 
     /// Whether [`swap_models`](Self::swap_models) has a model to go back to.
     pub fn has_before(&self) -> bool {
+        let _open = self.claim_read();
         // The second file is a swap that was killed before its last step.
         matches!(self.exists(), Ok(true))
             && (self.path(BEFORE).is_file() || self.path(ASIDE).is_file())
@@ -206,6 +226,7 @@ impl HandFolder {
         if remove::has_leftover(&self.data, &self.name)? {
             return Ok(true);
         }
+        let _open = self.claim_read();
         if !self.exists()? {
             return Ok(false);
         }
@@ -245,17 +266,55 @@ impl HandFolder {
         }
     }
 
-    /// Remove the folder of this name with everything in it. Refused while a learning runs.
+    /// Remove the folder of this name with everything in it. Refused while a learning runs, and
+    /// on Windows with [`Error::Busy`] while another program or another [`HandFolder`] uses the
+    /// folder; then nothing was changed and this one works on. After a delete this one and its
+    /// clones write nothing any more: each write is [`Error::Gone`].
     pub fn delete(&self) -> Result<(), Error> {
+        self.delete_with(|lock| remove::remove_locked(&self.data, &self.name, lock))
+    }
+
+    fn delete_with(
+        &self,
+        remove: impl FnOnce(&WriteLock) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
         if !self.exists()? && !self.has_stored()? {
             return Ok(());
         }
         let lock = self.write_lock()?;
-        if self.exists()? {
+        let mut claim = self.claim_write();
+        let was_there = self.exists()?;
+        if was_there {
             // No learning can start after this check: it needs the write lock.
             drop(self.try_learning_lock()?);
         }
-        remove::remove_locked(&self.data, &self.name, &lock).map(drop)
+        // Windows renames no folder with an open file in it, so the own lock file is closed. Not
+        // the one of a folder from before a removal: opened again, it would be another one.
+        let path = self.path(LOCK);
+        let closed = match &*claim {
+            Claim::Open(file) => is_same_file(file, &path).map_err(io_err(&path))? == Some(true),
+            _ => false,
+        };
+        if closed {
+            *claim = Claim::Gone;
+        }
+        let removed = remove(&lock);
+        if removed.is_ok() || (was_there && !matches!(self.exists(), Ok(true))) {
+            *claim = Claim::Gone;
+        } else if closed && let Ok(Some(file)) = open_existing(&path) {
+            // Still the same file: only who holds the write lock removes the folder.
+            *claim = Claim::Open(file);
+        }
+        removed.map(drop)
+    }
+
+    fn claim_read(&self) -> RwLockReadGuard<'_, Claim> {
+        // After a panic it holds what it should: no change of it is done by halves.
+        self.claim.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn claim_write(&self) -> RwLockWriteGuard<'_, Claim> {
+        self.claim.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -272,21 +331,28 @@ impl HandFolder {
     /// Before every change: the write lock, the private folder, no leftovers. [`Error::Gone`]
     /// when the folder is not the claimed one any more; then nothing is created.
     fn start_write(&self) -> Result<WriteLock, Error> {
-        if !self.exists()? && self.claimed.get().is_some() {
-            return Err(Error::Gone);
+        {
+            let claim = self.claim_read();
+            let there = self.exists()?;
+            if matches!(*claim, Claim::Gone) || (!there && matches!(*claim, Claim::Open(_))) {
+                return Err(Error::Gone);
+            }
         }
         let lock = self.write_lock()?;
         self.exists()?;
         let path = self.path(LOCK);
-        match self.claimed.get() {
-            Some(file) => match is_same_file(file, &path).map_err(io_err(&path))? {
-                Some(true) => self.private_dir(&self.dir)?,
-                _ => return Err(Error::Gone),
-            },
-            None => {
-                self.private_dir(&self.dir)?;
-                // Clones start one after the other here: this one holds the write lock.
-                let _ = self.claimed.set(open_lock(&path)?);
+        {
+            let mut claim = self.claim_write();
+            match &*claim {
+                Claim::Open(file) => match is_same_file(file, &path).map_err(io_err(&path))? {
+                    Some(true) => self.private_dir(&self.dir)?,
+                    _ => return Err(Error::Gone),
+                },
+                Claim::Nothing => {
+                    self.private_dir(&self.dir)?;
+                    *claim = Claim::Open(open_lock(&path)?);
+                }
+                Claim::Gone => return Err(Error::Gone),
             }
         }
         self.clean()?;
@@ -338,6 +404,7 @@ impl HandFolder {
     }
 
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>, Error> {
+        let _open = self.claim_read();
         if !self.exists()? {
             return Ok(None);
         }
@@ -411,10 +478,9 @@ fn open_existing(path: &Path) -> Result<Option<File>, Error> {
 mod tests {
     use super::*;
     use crate::Look;
+    use crate::files::link_dir;
     use serde_json::json;
     use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::{PermissionsExt, symlink};
 
     const SECRET: &str = "purple walrus";
 
@@ -443,8 +509,24 @@ mod tests {
 
     #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
+
+    /// Windows has no file modes.
+    #[cfg(not(unix))]
+    fn mode(_path: &Path) -> u32 {
+        0
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    fn set_mode(_path: &Path, _mode: u32) {}
 
     #[test]
     fn an_account_without_a_folder_is_empty_and_reading_creates_nothing() {
@@ -506,7 +588,7 @@ mod tests {
         let root = data.path().join("hand");
         fs::create_dir_all(&hand.dir).unwrap();
         for dir in [&root, &hand.dir] {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            set_mode(dir, 0o755);
         }
         hand.answer("a", text("b")).unwrap();
         hand.save_look(&json!({"slant": 1})).unwrap();
@@ -614,7 +696,6 @@ mod tests {
     }
 
     /// The error must name `link`.
-    #[cfg(unix)]
     fn assert_symlink<T>(result: Result<T, Error>, link: &Path) {
         match result {
             Err(Error::Link { path }) => assert_eq!(path, link),
@@ -624,18 +705,16 @@ mod tests {
     }
 
     /// A folder of somebody else with the files of an account in it, mode 0755.
-    #[cfg(unix)]
     fn foreign(dir: &Path) {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join(ANSWERS), r#"{"version":1,"answers":{}}"#).unwrap();
         fs::write(dir.join(LOOK), r#"{"version":1,"look":1}"#).unwrap();
         fs::write(dir.join(MINE), b"not ours").unwrap();
         fs::write(dir.join(BEFORE), b"not ours before").unwrap();
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        set_mode(dir, 0o755);
     }
 
     /// Every path below `dir` with its mode and its bytes.
-    #[cfg(unix)]
     fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
         let mut all = BTreeMap::from([(dir.to_path_buf(), (mode(dir), Vec::new()))]);
         for entry in fs::read_dir(dir).unwrap() {
@@ -650,24 +729,22 @@ mod tests {
     }
 
     /// `<data>/hand` or the account folder is a link to a foreign folder.
-    #[cfg(unix)]
     fn linked(root_is_link: bool) -> (tempfile::TempDir, HandFolder, PathBuf, PathBuf) {
         let (data, hand) = setup();
         let target = data.path().join("elsewhere");
         let link = if root_is_link {
             foreign(&target.join("anna"));
-            fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+            set_mode(&target, 0o755);
             hand.root.clone()
         } else {
             foreign(&target);
             fs::create_dir(&hand.root).unwrap();
             hand.dir.clone()
         };
-        symlink(&target, &link).unwrap();
+        link_dir(&target, &link);
         (data, hand, target, link)
     }
 
-    #[cfg(unix)]
     #[test]
     fn delete_never_follows_a_link() {
         for root_is_link in [true, false] {
@@ -679,7 +756,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_write_never_follows_a_link() {
         for root_is_link in [true, false] {
@@ -693,7 +769,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn lock_never_follows_a_link() {
         for root_is_link in [true, false] {
@@ -704,7 +779,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_read_never_follows_a_link() {
         for root_is_link in [true, false] {
@@ -717,14 +791,13 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_data_folder_can_be_a_link() {
         let (data, _) = setup();
         let real = data.path().join("real");
         fs::create_dir(&real).unwrap();
         let link = data.path().join("link");
-        symlink(&real, &link).unwrap();
+        link_dir(&real, &link);
         let hand = HandFolder::at(&link, "anna").unwrap();
         hand.keep_model(b"one").unwrap();
         assert_eq!(hand.model().unwrap().unwrap(), b"one");
@@ -880,8 +953,23 @@ mod tests {
         assert_eq!(hand.answers().unwrap().len(), 1);
         drop(lock);
         drop(again.lock().unwrap());
+        let dir = hand.dir.clone();
+        if cfg!(windows) {
+            assert_busy(again.delete(), &dir);
+            assert_eq!(hand.model().unwrap().unwrap(), b"one");
+            drop(hand);
+        }
         again.delete().unwrap();
-        assert!(!hand.dir.exists());
+        assert!(!dir.exists());
+    }
+
+    /// The error must name `dir`.
+    fn assert_busy<T>(result: Result<T, Error>, dir: &Path) {
+        match result {
+            Err(Error::Busy { path }) => assert_eq!(path, dir),
+            Err(e) => panic!("another error: {e}"),
+            Ok(_) => panic!("a folder in use was removed"),
+        }
     }
 
     /// All writes of a process, by name.
@@ -901,7 +989,13 @@ mod tests {
         let (data, hand) = setup();
         let _learning = hand.lock().unwrap();
         // The account is removed while it learns.
-        assert!(remove::remove(data.path(), "anna").unwrap());
+        let removed = remove::remove(data.path(), "anna");
+        if cfg!(windows) {
+            assert_busy(removed, &hand.dir);
+            hand.keep_model(b"new").unwrap();
+            return;
+        }
+        assert!(removed.unwrap());
         for (name, result) in writes(&hand) {
             assert!(matches!(result, Err(Error::Gone)), "{name}");
             assert!(!hand.dir.exists(), "{name}");
@@ -923,12 +1017,191 @@ mod tests {
     fn a_process_from_before_a_delete_never_brings_the_folder_back() {
         let (data, look) = setup();
         look.save_look(&json!(1)).unwrap();
-        HandFolder::at(data.path(), "anna")
-            .unwrap()
-            .delete()
-            .unwrap();
+        let deleted = HandFolder::at(data.path(), "anna").unwrap().delete();
+        if cfg!(windows) {
+            assert_busy(deleted, &look.dir);
+            look.save_look(&json!(2)).unwrap();
+            assert_eq!(look.look().unwrap(), Some(json!(2)));
+            return;
+        }
+        deleted.unwrap();
         assert!(matches!(look.save_look(&json!(2)), Err(Error::Gone)));
         assert!(!look.dir.exists());
+    }
+
+    #[test]
+    fn a_folder_that_was_replaced_is_not_written_to() {
+        let (data, first) = setup();
+        first.keep_model(b"old").unwrap();
+        first.keep_model(b"older").unwrap();
+        let removed = remove::remove(data.path(), "anna");
+        if cfg!(windows) {
+            // It cannot be replaced while the first one has it open.
+            assert_busy(removed, &first.dir);
+            for (name, result) in writes(&first) {
+                assert!(result.is_ok(), "{name}");
+            }
+            return;
+        }
+        assert!(removed.unwrap());
+        let second = HandFolder::at(data.path(), "anna").unwrap();
+        second.keep_model(b"new").unwrap();
+        for (name, result) in writes(&first) {
+            assert!(matches!(result, Err(Error::Gone)), "{name}");
+        }
+        assert_eq!(names(&second), [LOCK, MINE]);
+        assert_eq!(second.model().unwrap().unwrap(), b"new");
+    }
+
+    /// On every system a folder with another lock file is the folder of somebody else.
+    #[test]
+    fn a_folder_with_another_lock_file_is_not_written_to() {
+        let (_data, hand) = setup();
+        hand.claim().unwrap();
+        fs::remove_file(hand.path(LOCK)).unwrap();
+        fs::write(hand.path(LOCK), "").unwrap();
+        for (name, result) in writes(&hand) {
+            assert!(matches!(result, Err(Error::Gone)), "{name}");
+        }
+        assert_eq!(names(&hand), [LOCK]);
+    }
+
+    #[test]
+    fn delete_works_after_this_folder_wrote_something() {
+        let (data, hand) = setup();
+        let clone = hand.clone();
+        for (name, result) in writes(&hand).into_iter().chain(writes(&clone)) {
+            assert!(
+                matches!(result, Ok(()) | Err(Error::NoModelBefore)),
+                "{name}"
+            );
+        }
+        clone.delete().unwrap();
+        assert!(!hand.dir.exists() && !hand.has_stored().unwrap());
+        // Nothing comes back, also not into the next folder of that name.
+        let next = HandFolder::at(data.path(), "anna").unwrap();
+        for _ in 0..2 {
+            for hand in [&hand, &clone] {
+                for (name, result) in writes(hand) {
+                    assert!(matches!(result, Err(Error::Gone)), "{name}");
+                }
+            }
+            next.claim().unwrap();
+            assert_eq!(names(&next), [LOCK]);
+        }
+    }
+
+    #[test]
+    fn after_a_delete_nothing_is_written_also_without_a_write_before() {
+        let (data, hand) = setup();
+        let other = HandFolder::at(data.path(), "anna").unwrap();
+        other.keep_model(b"one").unwrap();
+        drop(other);
+        hand.delete().unwrap();
+        assert!(matches!(hand.claim(), Err(Error::Gone)));
+        assert!(!hand.dir.exists());
+    }
+
+    /// What Windows says when another program has the folder open.
+    fn refuse(hand: &HandFolder) -> Result<bool, Error> {
+        Err(Error::Busy {
+            path: hand.dir.clone(),
+        })
+    }
+
+    #[test]
+    fn a_refused_delete_changes_nothing() {
+        let (_data, hand) = setup();
+        // Before the first write the folder is still open to be claimed.
+        fs::create_dir_all(&hand.dir).unwrap();
+        assert_busy(hand.delete_with(|_| refuse(&hand)), &hand.dir);
+        hand.keep_model(b"one").unwrap();
+        assert_busy(hand.delete_with(|_| refuse(&hand)), &hand.dir);
+        hand.clone().keep_model(b"two").unwrap();
+        assert_eq!(before(&hand).unwrap(), b"one");
+        // It is still this very folder that is claimed.
+        fs::rename(hand.path(LOCK), hand.path("old")).unwrap();
+        fs::write(hand.path(LOCK), "").unwrap();
+        assert!(matches!(hand.claim(), Err(Error::Gone)));
+    }
+
+    #[test]
+    fn a_refused_delete_never_claims_the_folder_of_somebody_else() {
+        let (_data, hand) = setup();
+        hand.claim().unwrap();
+        fs::remove_file(hand.path(LOCK)).unwrap();
+        fs::write(hand.path(LOCK), "").unwrap();
+        assert_busy(hand.delete_with(|_| refuse(&hand)), &hand.dir);
+        for (name, result) in writes(&hand) {
+            assert!(matches!(result, Err(Error::Gone)), "{name}");
+        }
+        assert_eq!(names(&hand), [LOCK]);
+    }
+
+    /// The folder has its new name already, but could not be deleted as a whole.
+    #[test]
+    fn an_unfinished_delete_is_the_end_of_this_folder() {
+        let (_data, hand) = setup();
+        hand.keep_model(b"one").unwrap();
+        let left = hand.root.join(".removed-anna-0123456789abcdef");
+        let unfinished = hand.delete_with(|_| {
+            // Nothing of it is open here, else Windows refuses this.
+            fs::rename(&hand.dir, &left).unwrap();
+            Err(Error::Io {
+                path: left.clone(),
+                source: ErrorKind::PermissionDenied.into(),
+            })
+        });
+        assert!(matches!(unfinished, Err(Error::Io { .. })));
+        assert!(matches!(hand.claim(), Err(Error::Gone)));
+        assert!(!hand.dir.exists() && hand.has_stored().unwrap());
+        hand.delete().unwrap();
+        assert!(!left.exists() && !hand.has_stored().unwrap());
+    }
+
+    /// Reading needs no lock, but on Windows an open file keeps the folder where it is.
+    #[test]
+    fn a_reading_clone_is_never_in_the_way_of_a_delete() {
+        for _ in 0..20 {
+            let (_data, hand) = setup();
+            hand.keep_model(&[7; 100_000]).unwrap();
+            let clone = hand.clone();
+            let reads = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    assert!(clone.has_model());
+                    reads.wait();
+                    while clone.model().unwrap().is_some() {
+                        let _ = (clone.has_model(), clone.has_before());
+                        let _ = clone.has_stored();
+                    }
+                });
+                reads.wait();
+                hand.delete().unwrap();
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_removal_is_refused_while_another_one_has_the_folder_open() {
+        let (data, hand) = setup();
+        let other = HandFolder::at(data.path(), "anna").unwrap();
+        hand.answer("a", text("b")).unwrap();
+        hand.keep_model(b"one").unwrap();
+        other.keep_model(b"two").unwrap();
+        let start = snapshot(&hand.dir);
+        assert_busy(hand.delete(), &hand.dir);
+        assert_busy(remove::remove(data.path(), "anna"), &hand.dir);
+        assert_eq!(snapshot(&hand.dir), start);
+        assert!(remove::sweep(data.path()).is_empty());
+        assert!(!remove::has_leftover(data.path(), "anna").unwrap());
+        // Both work on.
+        other.save_look(&json!(1)).unwrap();
+        hand.answer("c", text("d")).unwrap();
+        drop(other);
+        hand.delete().unwrap();
+        assert!(!hand.dir.exists() && !hand.has_stored().unwrap());
     }
 
     #[test]
@@ -959,7 +1232,7 @@ mod tests {
         });
     }
 
-    /// A file that Notedown 0.3.0 can have written.
+    /// `answers.json` was written by Notedown 0.3.0. `look.json` is made by hand in its format.
     fn notedown(name: &str) -> Vec<u8> {
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         fs::read(crate_dir.join("tests/data/v0.3.0").join(name)).unwrap()
@@ -1016,6 +1289,10 @@ mod tests {
         assert_eq!(fs::read(dir.join("answers.json")).unwrap(), answers);
         hand.save_look(&value).unwrap();
         assert_eq!(hand.look().unwrap().unwrap(), value);
+        assert_eq!(
+            fs::read(dir.join("look.json")).unwrap(),
+            notedown("look.json")
+        );
 
         // Swapped.
         hand.swap_models().unwrap();
