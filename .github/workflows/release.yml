@@ -36,6 +36,8 @@ jobs:
 
       - name: The tag must name the version of its crate
         id: crate
+        # With pipefail: an error of cargo or jq stops here.
+        shell: bash
         run: |
           case "$GITHUB_REF_NAME" in
             learn-v*) name=gargot-learn version="${GITHUB_REF_NAME#learn-v}" ;;
