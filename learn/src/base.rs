@@ -20,8 +20,10 @@ pub struct Base {
     pub url: &'static str,
 }
 
-/// The base model of Gargot. It comes from Ductus and has other terms than the code: it
-/// learned from the IAM database, so it is for non-commercial use.
+/// The base model of Gargot. It has other terms than the code: it comes from Ductus, which is
+/// under the MIT license, and it learned from the IAM database, which is free for
+/// non-commercial research. The Ductus README says that the model follows the same terms. A
+/// model that you learn starts from it, so treat it the same way.
 pub const BASE: Base = Base {
     file_name: "ductus-base-1.fchw",
     size: 14_739_181,

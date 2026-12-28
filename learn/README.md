@@ -29,6 +29,7 @@ use gargot_learn::{BASE, Control, HandFolder, Line, learn, write};
 fn learn_and_write(data: &Path, lines: &[Line]) -> Result<(), Box<dyn Error>> {
     let base = BASE.open(&std::fs::read(BASE.file_name)?)?;
 
+    std::fs::create_dir_all(data)?;
     let folder = HandFolder::at(data, "mine")?;
     folder.claim()?;
     let _lock = folder.lock()?;
@@ -45,6 +46,8 @@ fn learn_and_write(data: &Path, lines: &[Line]) -> Result<(), Box<dyn Error>> {
 }
 ```
 
+You make a `Line` from strokes and text: `id` is `line_id(&strokes)`, `text` is what the line says, `strokes` are the pen strokes. Without notes, `note` is empty and `page` is 0.
+
 `learn` needs at least 50 good lines (`ENOUGH`). More is better.
 
 Without the default feature `learn` you get the lines, the answers and the private folder, but not Gargot.
@@ -55,13 +58,15 @@ A learned model can imitate the handwriting of a person. Only learn a hand when 
 
 Texts and strokes never get into an error or a `Debug` output of this crate. There is one exception: the error for a typed text that cannot be written names the characters that are not possible.
 
-## Non-commercial use
+## May I use the model?
 
-The base model comes from [Ductus](https://github.com/milar111/Ductus). It was learned from the IAM On-Line Handwriting Database. So a model that you learn with it is for non-commercial use. The [README of Gargot](https://github.com/jordiboehme/gargot#may-i-use-the-model) says more. The code of this crate is under the MPL-2.0.
+The code of this crate is under the MPL-2.0. The base model has different terms. It comes from [Ductus](https://github.com/milar111/Ductus), which is under the MIT license. It learned from the IAM database, which is free for non-commercial research. The Ductus README says that the model follows the same terms.
+
+A model that you learn starts from the base model, so treat it the same way. The [README of Gargot](https://github.com/jordiboehme/gargot#may-i-use-the-model) says more.
 
 ## The private folder
 
-The files are in `<data>/hand/<name>/`. On Mac and Linux only you can open them.
+The files are in `<data>/hand/<name>/`. On Mac and Linux only you can open them. The data folder `<data>` must exist, `HandFolder` never makes it.
 
 - Keep one `HandFolder` open for each hand. Clones are fine.
 - After a `delete` this folder writes nothing any more. Open a new one.

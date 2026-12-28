@@ -15,7 +15,9 @@
 //! // The lines the person wrote, from your program.
 //! let lines: Vec<Line> = Vec::new();
 //! let base = BASE.open(&std::fs::read(BASE.file_name)?)?;
-//! let folder = HandFolder::at(Path::new("data"), "mine")?;
+//! let data = Path::new("data");
+//! std::fs::create_dir_all(data)?;
+//! let folder = HandFolder::at(data, "mine")?;
 //! folder.claim()?;
 //! let _lock = folder.lock()?;
 //! let answers = folder.answers()?;
@@ -53,7 +55,7 @@ pub use base::{BASE, Base};
 pub use error::Error;
 pub use folder::{HandFolder, HandLock};
 #[cfg(feature = "learn")]
-pub use gargot::{Control, Model};
+pub use gargot::{Control, Model, WriteError, WrittenLine};
 pub use ink::{Area, Pair, Stroke, ink_lines, pair};
 #[cfg(feature = "learn")]
 pub use learn::{ENOUGH, Went, learn, look, practice, threads, write};
