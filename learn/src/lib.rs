@@ -5,9 +5,16 @@
 #![forbid(unsafe_code)]
 
 mod answer;
+mod error;
+mod files;
+mod folder;
 mod ink;
 mod line;
+mod remove;
 
 pub use answer::Answer;
+pub use error::Error;
+pub use folder::{HandFolder, HandLock};
 pub use ink::{Area, Pair, Stroke, ink_lines, pair};
 pub use line::{Line, Look, line_id};
+pub use remove::{remove, sweep};
