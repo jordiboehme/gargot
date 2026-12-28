@@ -114,6 +114,8 @@ let learned = base.learn("my hand", &samples, &LearnOptions::default(), &Control
 std::fs::write("my-hand.fchw", learned.model.to_bytes())?;
 ```
 
+The crate [`gargot-learn`](learn/) does the work around this for you. It takes your pen strokes and texts, asks about doubtful lines, gives you sentences to copy and keeps the model in a private folder.
+
 Good to know:
 
 - **How many lines:** at least 50 good ones. More is better. I used 1000 lines from my notes, and 564 of them were good enough to learn from.

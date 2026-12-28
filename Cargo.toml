@@ -12,6 +12,9 @@ keywords = ["handwriting", "plotter", "neural-network", "strokes", "svg"]
 categories = ["graphics", "text-processing"]
 include = ["/src/**", "/examples/write.rs", "/examples/learn.rs", "/README.md", "/LICENSE"]
 
+[workspace]
+members = ["learn"]
+
 [features]
 # What the example `sheet` needs to look inside. Not part of the API: it can
 # change in any release.

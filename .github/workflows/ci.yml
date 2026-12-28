@@ -34,17 +34,23 @@ jobs:
         run: cargo fmt --all --check
 
       - name: cargo clippy
-        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      # --workspace turns the default features on, so this needs a run of its own.
+      - name: cargo clippy of gargot-learn without Gargot
+        run: cargo clippy -p gargot-learn --all-targets --no-default-features --locked -- -D warnings
 
       - name: cargo doc
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
           cargo doc --no-deps --locked
-          cargo doc --no-deps --locked --all-features
+          cargo doc --no-deps --locked --workspace --all-features
 
-      - name: The package builds on its own
-        run: cargo package --locked
+      # Together, so gargot-learn is built against this Gargot, also before
+      # that is on crates.io.
+      - name: Each package builds on its own
+        run: cargo package --workspace --locked
 
   test:
     name: test (${{ matrix.os }})
@@ -72,6 +78,17 @@ jobs:
           GARGOT_FAST: 1
         run: cargo test --locked --all-features
 
+      # Not with --workspace: it would turn features of gargot on for the runs above.
+      - name: cargo test of gargot-learn
+        env:
+          GARGOT_FAST: 1
+        run: cargo test --locked -p gargot-learn
+
+      - name: cargo test of gargot-learn without Gargot
+        env:
+          GARGOT_FAST: 1
+        run: cargo test --locked -p gargot-learn --no-default-features
+
   # The oldest Rust that Cargo.toml promises.
   oldest-rust:
     name: oldest-rust
@@ -86,6 +103,8 @@ jobs:
         run: |
           rustup toolchain install 1.99.0 --profile minimal
           cargo +1.99.0 check --locked
+          cargo +1.99.0 check --locked -p gargot-learn
+          cargo +1.99.0 check --locked -p gargot-learn --no-default-features
 
   cargo-deny:
     name: cargo-deny
@@ -101,7 +120,8 @@ jobs:
           # Move it together with rust-toolchain.toml.
           rust-version: '1.100.1'
           command: check
-          arguments: --all-features --locked
+          # Without --workspace only what gargot needs is checked.
+          arguments: --workspace --all-features --locked
 
   tools:
     name: tools
@@ -115,7 +135,7 @@ jobs:
       - name: Test the model tools
         run: python3 -m unittest discover -s tests
 
-      - name: The version has its release notes
+      - name: The versions have their release notes
         run: python3 tools/release_notes.py
 
   workflow-lint:
