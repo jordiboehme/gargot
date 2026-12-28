@@ -46,7 +46,16 @@ fn learn_and_write(data: &Path, lines: &[Line]) -> Result<(), Box<dyn Error>> {
 }
 ```
 
-You make a `Line` from strokes and text: `id` is `line_id(&strokes)`, `text` is what the line says, `strokes` are the pen strokes. Without notes, `note` is empty and `page` is 0.
+You make a `Line` from its text and its pen strokes:
+
+```rust
+use gargot_learn::Line;
+
+let mut line = Line::new("Hello there", vec![vec![[0.0, 0.0], [3.0, 5.0]]]);
+// Only when it is from a note.
+line.note = "Diary".into();
+line.page = 2;
+```
 
 `learn` needs at least 50 good lines (`ENOUGH`). More is better.
 

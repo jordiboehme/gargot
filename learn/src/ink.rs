@@ -19,6 +19,7 @@ pub struct Area {
 /// A line of text and the pen strokes that wrote it, in pen order.
 ///
 /// It has no `Debug`: texts and strokes must not reach a log.
+#[non_exhaustive]
 pub struct Pair {
     /// What the line says.
     pub text: String,

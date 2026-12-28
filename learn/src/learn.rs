@@ -16,6 +16,7 @@ const NAME: &str = "my hand";
 
 /// How a learning went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Went {
     /// The lines that the model learned from or was tested with.
     pub used: usize,
@@ -150,7 +151,7 @@ pub(crate) mod tests {
     use gargot::train::TrainError;
 
     use super::*;
-    use crate::{Stroke, line_id};
+    use crate::Stroke;
 
     /// A tiny model with random weights that knows only " abc.". It is tests/fixtures/tiny.fchw
     /// of Gargot, made by tools/reference.py. It holds nothing of a person's hand.
@@ -173,11 +174,9 @@ pub(crate) mod tests {
 
     fn line(text: &str, strokes: Vec<Stroke>) -> Line {
         Line {
-            id: line_id(&strokes),
-            text: text.into(),
-            strokes,
             note: "Diary".into(),
             page: 2,
+            ..Line::new(text, strokes)
         }
     }
 

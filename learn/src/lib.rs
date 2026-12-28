@@ -12,8 +12,8 @@
 //!
 //! use gargot_learn::{BASE, Control, HandFolder, Line, learn};
 //!
-//! // The lines the person wrote, from your program.
-//! let lines: Vec<Line> = Vec::new();
+//! // The lines the person wrote, from your program. This one has a single stroke.
+//! let lines = vec![Line::new("Hello there", vec![vec![[0.0, 0.0], [3.0, 5.0]]])];
 //! let base = BASE.open(&std::fs::read(BASE.file_name)?)?;
 //! let data = Path::new("data");
 //! std::fs::create_dir_all(data)?;

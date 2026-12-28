@@ -8,9 +8,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{Answer, Stroke};
 
-/// A written line.
+/// A written line. [`Line::new`] makes one.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct Line {
     /// The [`line_id`] of its strokes.
     pub id: String,
@@ -24,6 +25,20 @@ pub struct Line {
     /// line that was read back does not come from them.
     #[serde(serialize_with = "write_rounded")]
     pub strokes: Vec<Stroke>,
+}
+
+impl Line {
+    /// A line with its text and its pen strokes, without a note: set `note` and `page` when it
+    /// has one. The id is the [`line_id`] of the strokes.
+    pub fn new(text: impl Into<String>, strokes: Vec<Stroke>) -> Line {
+        Line {
+            id: line_id(&strokes),
+            text: text.into(),
+            note: String::new(),
+            page: 0,
+            strokes,
+        }
+    }
 }
 
 fn write_rounded<S: Serializer>(strokes: &[Stroke], s: S) -> Result<S::Ok, S::Error> {
@@ -64,6 +79,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 /// What the lines are good for. `good`, `ask` and `left_out` together are all lines.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct Look {
     /// The lines to learn from.
     pub good: usize,
@@ -117,6 +133,14 @@ mod tests {
     }
 
     #[test]
+    fn a_new_line_has_the_id_of_its_strokes_and_no_note() {
+        let line = Line::new("one", strokes());
+        assert_eq!(line.id, line_id(&strokes()));
+        assert_eq!((&line.text[..], line.strokes), ("one", strokes()));
+        assert_eq!((&line.note[..], line.page), ("", 0));
+    }
+
+    #[test]
     fn debug_of_a_line_has_no_content() {
         let line = Line {
             id: "0011223344556677".into(),
@@ -164,10 +188,7 @@ mod tests {
     fn later_answers_are_counted() {
         let line = |id: &str| Line {
             id: id.into(),
-            text: "one".into(),
-            strokes: strokes(),
-            note: String::new(),
-            page: 0,
+            ..Line::new("one", strokes())
         };
         let mut look = Look {
             good: 0,
