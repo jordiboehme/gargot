@@ -12,7 +12,9 @@
 //! The folder can be removed at any time, also by another process, and the next person can have
 //! the same name. So the first write of a [`HandFolder`], or
 //! [`HandFolder::claim`], keeps the lock file of the folder open. Each later write checks under
-//! the write lock that the folder still has this very file, else it is [`Error::Gone`].
+//! the write lock that the folder still has this very file, else it is [`Error::Gone`]. A delete
+//! checks the same. A read has no lock, so it checks after it: a folder never gets its name back,
+//! so what was read before is from the right one.
 //!
 //! Windows renames no folder that has an open file in it, and a removal starts with a rename. So
 //! there a removal is [`Error::Busy`] while another [`HandFolder`] has written, or while anybody
@@ -62,6 +64,11 @@ struct LookFile {
 }
 
 /// The private folder of one name. A clone writes into the same folder as the first.
+///
+/// It can be removed by another program, and somebody can make the next one with the same name.
+/// After a [`claim`](Self::claim), a write or a [`delete`](Self::delete) this one never touches
+/// the next: reads, writes and deletes are [`Error::Gone`]. Before that it reads and deletes the
+/// folder that has the name now.
 #[derive(Debug, Clone)]
 pub struct HandFolder {
     data: PathBuf,
@@ -173,10 +180,11 @@ impl HandFolder {
         self.read(MINE)
     }
 
-    /// Whether there is a [`model`](Self::model), without reading it.
+    /// Whether there is a [`model`](Self::model), without reading it. Not when it is the one of
+    /// somebody else.
     pub fn has_model(&self) -> bool {
-        let _open = self.claim_read();
-        matches!(self.exists(), Ok(true)) && self.path(MINE).is_file()
+        let found = self.read_own(|| Ok(self.path(MINE).is_file()));
+        matches!(found, Ok(Some(true)))
     }
 
     /// Use a new model. The old one becomes the one before.
@@ -208,10 +216,9 @@ impl HandFolder {
 
     /// Whether [`swap_models`](Self::swap_models) has a model to go back to.
     pub fn has_before(&self) -> bool {
-        let _open = self.claim_read();
         // The second file is a swap that was killed before its last step.
-        matches!(self.exists(), Ok(true))
-            && (self.path(BEFORE).is_file() || self.path(ASIDE).is_file())
+        let found = self.read_own(|| Ok(self.path(BEFORE).is_file() || self.path(ASIDE).is_file()));
+        matches!(found, Ok(Some(true)))
     }
 
     /// Take the lock for a learning. Fails at once when another learning of this name has it.
@@ -224,29 +231,29 @@ impl HandFolder {
     /// Whether there is anything that [`delete`](Self::delete) removes, also a damaged file and
     /// what a failed delete left. Creates nothing.
     pub fn has_stored(&self) -> Result<bool, Error> {
+        self.is_own_there(&self.claim_read())?;
         if remove::has_leftover(&self.data, &self.name)? {
             return Ok(true);
         }
-        let _open = self.claim_read();
-        if !self.exists()? {
-            return Ok(false);
-        }
-        let files = match std::fs::read_dir(&self.dir) {
-            // Deleted meanwhile.
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-            files => files.map_err(io_err(&self.dir))?,
-        };
-        for file in files {
-            if file.map_err(io_err(&self.dir))?.file_name() != LOCK {
-                return Ok(true);
+        let found = self.read_own(|| {
+            let files = match std::fs::read_dir(&self.dir) {
+                // Deleted meanwhile.
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+                files => files.map_err(io_err(&self.dir))?,
+            };
+            for file in files {
+                if file.map_err(io_err(&self.dir))?.file_name() != LOCK {
+                    return Ok(true);
+                }
             }
-        }
-        Ok(false)
+            Ok(false)
+        })?;
+        Ok(found == Some(true))
     }
 
     /// Whether a learning of this name runs now. Creates nothing.
     pub fn is_learning(&self) -> Result<bool, Error> {
-        if !self.exists()? {
+        if !self.is_own_there(&self.claim_read())? {
             return Ok(false);
         }
         // `lock` holds the write lock while it takes the learning lock. So this probe never
@@ -256,6 +263,10 @@ impl HandFolder {
             return Ok(false);
         };
         write.lock_shared().map_err(io_err(&path))?;
+        // Nobody replaces the folder from here on.
+        if !self.is_own_there(&self.claim_read())? {
+            return Ok(false);
+        }
         let path = self.path(LOCK);
         let Some(learning) = open_existing(&path)? else {
             return Ok(false);
@@ -272,7 +283,10 @@ impl HandFolder {
     /// folder; then nothing was changed and this one works on. After a delete this one and its
     /// clones write nothing any more: each write is [`Error::Gone`]. This is so too when there was
     /// nothing to remove, and when the lock file cannot be opened again after a refused delete:
-    /// then it is not sure whose folder it is.
+    /// then it is not sure whose folder it is. Then only a new [`HandFolder`] can use it.
+    ///
+    /// [`Error::Gone`], and nothing is changed, when this one had a folder and another one has the
+    /// name now: that is the folder of somebody else.
     pub fn delete(&self) -> Result<(), Error> {
         self.delete_with(|lock| remove::remove_locked(&self.data, &self.name, lock))
     }
@@ -291,18 +305,15 @@ impl HandFolder {
         }
         let lock = self.write_lock()?;
         let mut claim = self.claim_write();
-        let was_there = self.exists()?;
+        // Nobody replaces the folder while the write lock is held.
+        let was_there = self.is_own_there(&claim)?;
         if was_there {
             // No learning can start after this check: it needs the write lock.
             drop(self.try_learning_lock()?);
         }
-        // Windows renames no folder with an open file in it, so the own lock file is closed. Not
-        // the one of a folder from before a removal: opened again, it would be another one.
+        // Windows renames no folder with an open file in it, so the own lock file is closed.
         let path = self.path(LOCK);
-        let closed = match &*claim {
-            Claim::Open(file) => is_same_file(file, &path).map_err(io_err(&path))? == Some(true),
-            _ => false,
-        };
+        let closed = was_there && matches!(*claim, Claim::Open(_));
         if closed {
             *claim = Claim::Gone;
         }
@@ -334,6 +345,46 @@ impl HandFolder {
     /// can be kept elsewhere.
     fn exists(&self) -> Result<bool, Error> {
         remove::exists(&self.data, &self.name)
+    }
+
+    /// Whether the name has a folder that this one may use: any before the first write, then only
+    /// the one of the claim. [`Error::Gone`] for the folder of somebody else.
+    fn is_own_there(&self, claim: &Claim) -> Result<bool, Error> {
+        if !self.exists()? {
+            return Ok(false);
+        }
+        match claim {
+            Claim::Nothing => return Ok(true),
+            Claim::Open(file) => {
+                let path = self.path(LOCK);
+                if is_same_file(file, &path).map_err(io_err(&path))? == Some(true) {
+                    return Ok(true);
+                }
+            }
+            Claim::Gone => {}
+        }
+        // It can have been removed since the first look, with nobody after it.
+        if self.exists()? {
+            Err(Error::Gone)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// What `read` finds in the own folder, `None` without a folder. `read` must not take the
+    /// claim: it is held meanwhile.
+    fn read_own<T>(&self, read: impl FnOnce() -> Result<T, Error>) -> Result<Option<T>, Error> {
+        let claim = self.claim_read();
+        if !self.is_own_there(&claim)? {
+            return Ok(None);
+        }
+        let found = read();
+        // The folder can have been replaced before the read. When it is still the own one now,
+        // it was so all the time.
+        if matches!(*claim, Claim::Open(_)) && !self.is_own_there(&claim)? {
+            return Ok(None);
+        }
+        found.map(Some)
     }
 
     /// Before every change: the write lock, the private folder, no leftovers. [`Error::Gone`]
@@ -412,16 +463,13 @@ impl HandFolder {
     }
 
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>, Error> {
-        let _open = self.claim_read();
-        if !self.exists()? {
-            return Ok(None);
-        }
         let path = self.path(name);
-        match std::fs::read(&path) {
+        let found = self.read_own(|| match std::fs::read(&path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(io_err(&path)(e)),
-        }
+        });
+        found.map(Option::flatten)
     }
 
     fn read_json<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, Error> {
@@ -1155,13 +1203,124 @@ mod tests {
     fn a_refused_delete_never_claims_the_folder_of_somebody_else() {
         let (_data, hand) = setup();
         hand.claim().unwrap();
-        fs::remove_file(hand.path(LOCK)).unwrap();
-        fs::write(hand.path(LOCK), "").unwrap();
-        assert_busy(hand.delete_with(|_| refuse(&hand)), &hand.dir);
+        replace_lock_file(&hand);
+        let refused = hand.delete_with(|_| panic!("it is not removed"));
+        assert!(matches!(refused, Err(Error::Gone)));
         for (name, result) in writes(&hand) {
             assert!(matches!(result, Err(Error::Gone)), "{name}");
         }
         assert_eq!(names(&hand), [LOCK]);
+    }
+
+    /// For every system: Windows refuses to remove the folder while its lock file is open.
+    fn replace_lock_file(hand: &HandFolder) {
+        fs::remove_file(hand.path(LOCK)).unwrap();
+        fs::write(hand.path(LOCK), "").unwrap();
+    }
+
+    /// All reads that can fail, by name.
+    fn reads(hand: &HandFolder) -> [(&'static str, Result<(), Error>); 5] {
+        [
+            ("answers", hand.answers().map(drop)),
+            ("look", hand.look().map(drop)),
+            ("model", hand.model().map(drop)),
+            ("stored", hand.has_stored().map(drop)),
+            ("learning", hand.is_learning().map(drop)),
+        ]
+    }
+
+    /// `old` is from before the folder that `next` fills here.
+    fn assert_next_is_safe_from(old: &HandFolder, next: &HandFolder) {
+        next.answer("a", text(SECRET)).unwrap();
+        next.save_look(&json!(1)).unwrap();
+        next.keep_model(b"one").unwrap();
+        next.keep_model(b"two").unwrap();
+        // What an earlier delete left stays too: nothing at all is changed.
+        fs::create_dir(next.root.join(".removed-anna-0123456789abcdef")).unwrap();
+        let start = snapshot(&next.root);
+        for old in [old, &old.clone()] {
+            for (name, result) in reads(old) {
+                assert!(matches!(result, Err(Error::Gone)), "{name}");
+            }
+            assert!(!old.has_model() && !old.has_before());
+            assert!(matches!(old.delete(), Err(Error::Gone)));
+        }
+        assert_eq!(snapshot(&next.root), start);
+        assert_eq!(next.model().unwrap().unwrap(), b"two");
+    }
+
+    /// Without a folder there is nothing to read and nothing to delete.
+    fn assert_empty_after(next: &HandFolder, old: &HandFolder) {
+        next.delete().unwrap();
+        for (name, result) in reads(old) {
+            assert!(result.is_ok(), "{name}");
+        }
+        assert!(old.model().unwrap().is_none());
+        old.delete().unwrap();
+    }
+
+    #[test]
+    fn the_next_folder_is_safe_from_one_that_was_removed() {
+        let (data, old) = setup();
+        old.keep_model(b"old").unwrap();
+        let removed = remove::remove(data.path(), "anna");
+        if cfg!(windows) {
+            assert_busy(removed, &old.dir);
+            return;
+        }
+        assert!(removed.unwrap());
+        let next = HandFolder::at(data.path(), "anna").unwrap();
+        assert_next_is_safe_from(&old, &next);
+        assert_empty_after(&next, &old);
+    }
+
+    #[test]
+    fn the_next_folder_is_safe_from_one_that_was_deleted() {
+        let (data, old) = setup();
+        old.keep_model(b"old").unwrap();
+        old.delete().unwrap();
+        let next = HandFolder::at(data.path(), "anna").unwrap();
+        assert_next_is_safe_from(&old, &next);
+        assert_empty_after(&next, &old);
+    }
+
+    #[test]
+    fn the_next_folder_is_safe_from_one_with_another_lock_file() {
+        let (data, old) = setup();
+        old.claim().unwrap();
+        replace_lock_file(&old);
+        let next = HandFolder::at(data.path(), "anna").unwrap();
+        assert_next_is_safe_from(&old, &next);
+    }
+
+    /// The moment between the check and the read, when somebody replaces the folder.
+    #[test]
+    fn a_folder_that_is_replaced_during_a_read_is_not_read() {
+        let (_data, hand) = setup();
+        hand.keep_model(b"one").unwrap();
+        let found = hand.read_own(|| {
+            replace_lock_file(&hand);
+            Ok(fs::read(hand.path(MINE)).unwrap())
+        });
+        assert!(matches!(found, Err(Error::Gone)));
+    }
+
+    /// Without a write there is no folder it began with.
+    #[test]
+    fn without_a_claim_the_folder_that_is_there_is_read_and_deleted() {
+        let (data, hand) = setup();
+        let first = HandFolder::at(data.path(), "anna").unwrap();
+        first.keep_model(b"first").unwrap();
+        assert_eq!(hand.model().unwrap().unwrap(), b"first");
+        first.delete().unwrap();
+        assert!(hand.model().unwrap().is_none());
+        let next = HandFolder::at(data.path(), "anna").unwrap();
+        next.keep_model(b"next").unwrap();
+        assert_eq!(hand.model().unwrap().unwrap(), b"next");
+        assert!(hand.has_model() && hand.has_stored().unwrap());
+        drop(next);
+        hand.delete().unwrap();
+        assert!(!hand.dir.exists());
     }
 
     /// The folder has its new name already, but could not be deleted as a whole.
