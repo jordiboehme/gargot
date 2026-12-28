@@ -12,7 +12,6 @@ use crate::marks::{Letter, add_mark, around, find_letter, remove_dots};
 use crate::model::Model;
 use crate::net::Rng;
 use crate::phrase::{self, Piece, Strokes, foot};
-use crate::reader::PASS;
 use crate::rounds::{TRIES, Work, in_rounds};
 use crate::signs::{replace, sign};
 
@@ -303,8 +302,8 @@ impl Try {
         self.letters.iter().filter(|l| !l.clear).count()
     }
 
-    fn passes(&self) -> bool {
-        self.score < PASS && self.unclear() == 0 && !self.stray_dot
+    fn passes(&self, limit: f32) -> bool {
+        self.score < limit && self.unclear() == 0 && !self.stray_dot
     }
 
     /// Lower is better. A mark in the wrong place or a dot too many is worse
@@ -348,7 +347,8 @@ fn write_parts(
         }
         Part::Sign(_) | Part::Space => Some(Vec::new()),
     };
-    let tries = in_rounds(&work, threads, control, &Try::passes, &write)?;
+    let passes = |t: &Try| t.passes(m.pass());
+    let tries = in_rounds(&work, threads, control, &passes, &write)?;
     let mut out: Vec<Option<Written>> = parts.iter().map(|_| None).collect();
     for ((i, work), tries) in own.iter().zip(&work).zip(tries) {
         out[*i] = match &parts[*i] {
@@ -377,7 +377,7 @@ fn try_letter(
         let bounds = around(strokes.0.iter().flatten().map(|p| p.0)).unwrap_or_default();
         let at = Letter {
             bounds,
-            clear: score < PASS,
+            clear: score < m.pass(),
         };
         Try {
             letters: extra.iter().map(|_| at).collect(),
@@ -399,10 +399,10 @@ fn take_best(
 ) -> Option<Written> {
     let counts = Counts {
         tries: tries.len(),
-        passed: tries.iter().filter(|t| t.passes()).count(),
+        passed: tries.iter().filter(|t| t.passes(m.pass())).count(),
     };
-    // A pass costs less than `PASS` and anything else more. The first of
-    // equals is taken.
+    // A pass costs less than the model's limit and anything else not less, as
+    // the limit is at most 1. The first of equals is taken.
     let best = tries
         .into_iter()
         .reduce(|best, one| if one.cost() < best.cost() { one } else { best });
@@ -445,7 +445,7 @@ fn take_best(
     Some(Written {
         strokes,
         slant,
-        hard_to_read: score >= PASS || stray_dot,
+        hard_to_read: score >= m.pass() || stray_dot,
         unsure,
         counts,
     })
@@ -633,7 +633,8 @@ mod tests {
 
     use super::*;
     use crate::marks::around;
-    use crate::testing::{real_model, senseless, tiny};
+    use crate::reader::PASS;
+    use crate::testing::{real_model, senseless, tiny, tiny_with};
 
     fn go(line: &str, seed: u64) -> Result<WrittenLine, WriteError> {
         write_line(&tiny(), line, 0.5, seed, &Control::new())
@@ -788,6 +789,11 @@ mod tests {
 
     /// Writes `ii` with tries made by `one` from their number.
     fn best_of(one: impl Fn(usize) -> Try + Sync) -> Written {
+        best_with(&tiny(), one)
+    }
+
+    /// The same with the model `m`.
+    fn best_with(m: &Model, one: impl Fn(usize) -> Try + Sync) -> Written {
         let extra = [(1, Extra::Mark(crate::letters::Mark::Acute))];
         let number = |seed: &u64| (0..TRIES).find(|i| Rng::derive(5, *i as u64) == *seed);
         let make =
@@ -796,8 +802,9 @@ mod tests {
             seed: 5,
             round: ROUND,
         }];
-        let mut tries = in_rounds(&work, 2, &Control::new(), &Try::passes, &make).unwrap();
-        take_best(&tiny(), &['i', 'i'], &extra, 5, tries.remove(0)).unwrap()
+        let passes = |t: &Try| t.passes(m.pass());
+        let mut tries = in_rounds(&work, 2, &Control::new(), &passes, &make).unwrap();
+        take_best(m, &['i', 'i'], &extra, 5, tries.remove(0)).unwrap()
     }
 
     #[test]
@@ -818,6 +825,57 @@ mod tests {
         // Nothing else there: the mark is named.
         let w = best_of(|i| marked_try(0.0, false, i as f64));
         assert_eq!((place(&w), w.unsure), (0.0, vec!['í']));
+    }
+
+    #[test]
+    fn the_limit_decides_hard_to_read() {
+        let score = |_| marked_try(0.3, true, 0.0);
+        let w = best_with(&tiny().with_pass(0.4), score);
+        assert!(!w.hard_to_read);
+        assert_eq!((w.counts.tries, w.counts.passed), (ROUND, ROUND));
+        let w = best_with(&tiny(), score);
+        assert!(w.hard_to_read);
+        assert_eq!((w.counts.tries, w.counts.passed), (TRIES, 0));
+    }
+
+    /// The tiny model writes nothing that can be read with the usual limit.
+    #[test]
+    fn a_part_passes_with_the_limit_of_its_model() {
+        let written = |m: &Model, seed| {
+            let parts = parts("abc");
+            let mut all = write_parts(m, &parts, 1.3, seed, &Control::new(), 2).unwrap();
+            all.remove(0).unwrap()
+        };
+        let own = tiny_with(" abc.", 1000.0);
+        for seed in 0..4 {
+            let w = written(&tiny(), seed);
+            assert!(w.hard_to_read);
+            assert_eq!((w.counts.tries, w.counts.passed), (TRIES, 0));
+            let w = written(&own, seed);
+            assert!(!w.hard_to_read, "{seed}");
+            assert_eq!(w.counts.tries, ROUND, "{seed}");
+            assert!(w.counts.passed > 0, "{seed}");
+        }
+    }
+
+    #[test]
+    fn a_letter_is_clear_with_the_limit_of_its_model() {
+        let extra = [(0, Extra::Mark(crate::letters::Mark::Acute))];
+        let tries = |pass| {
+            // The letters of the words that begin with a Z.
+            let m = tiny_with(" zeo.", pass);
+            let seeds: Vec<u64> = (0..8).collect();
+            try_letter(&m, 'Z', &extra, 1.3, &seeds, &AtomicBool::new(false)).unwrap()
+        };
+        let clear = |t: &Try| t.letters[0].clear;
+        let (usual, own) = (tries(PASS), tries(1000.0));
+        let between = |t: &&Try| (PASS..1000.0).contains(&t.score);
+        assert!(usual.iter().filter(between).count() > 0);
+        for (usual, own) in usual.iter().zip(&own) {
+            assert_eq!(usual.score, own.score);
+            assert!(!clear(usual) && !usual.passes(PASS));
+            assert_eq!(clear(own), own.score < 1000.0);
+        }
     }
 
     #[test]

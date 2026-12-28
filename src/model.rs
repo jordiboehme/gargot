@@ -8,10 +8,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::kernel::Panels;
+use crate::reader::PASS;
 
 const MAGIC: &[u8; 4] = b"FCHW";
 const FORMAT_VERSION: u32 = 1;
@@ -73,7 +74,37 @@ pub(crate) struct Header {
     pub attention: usize,
     pub reader_hidden: usize,
     pub reader_layers: usize,
+    /// A try with a score below this can be read well. A file without it
+    /// has the usual limit.
+    #[serde(
+        default = "usual_pass",
+        deserialize_with = "pass_or_nan",
+        skip_serializing_if = "is_usual_pass"
+    )]
+    pub pass: f32,
     pub tensors: Vec<Entry>,
+}
+
+fn usual_pass() -> f32 {
+    PASS
+}
+
+/// The usual limit is left out, so such a file stays as it was before models
+/// had their own.
+fn is_usual_pass(pass: &f32) -> bool {
+    *pass == PASS
+}
+
+/// JSON has no NaN and writes `null` for it, which is refused like any other
+/// senseless limit.
+fn pass_or_nan<'de, D: Deserializer<'de>>(from: D) -> Result<f32, D::Error> {
+    Ok(Option::deserialize(from)?.unwrap_or(f32::NAN))
+}
+
+/// Whether a score can be held against this limit. Above 1 a try with a mark
+/// in a wrong place could cost less than one that passes.
+fn is_limit(pass: f32) -> bool {
+    pass > 0.0 && pass <= 1.0
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -145,6 +176,9 @@ impl Model {
             .ok_or(ModelError::Damaged)?;
         let header: Header = serde_json::from_slice(&bytes[12..header_end])
             .map_err(|e| ModelError::Incomplete(e.to_string()))?;
+        if !is_limit(header.pass) {
+            return Err(ModelError::Damaged);
+        }
         let body = &bytes[header_end..end];
         let needed = header.needed()?;
         let sizes = needed.iter().map(|(_, r, c)| (*r, *c, header.dtype));
@@ -236,6 +270,34 @@ impl Model {
     /// The characters the networks know.
     pub fn alphabet(&self) -> &[char] {
         &self.alphabet
+    }
+
+    /// A try with a score below this can be read well.
+    pub(crate) fn pass(&self) -> f32 {
+        self.header.pass
+    }
+
+    #[cfg(any(test, feature = "train"))]
+    pub(crate) fn with_pass(mut self, pass: f32) -> Model {
+        debug_assert!(is_limit(pass), "{pass}");
+        self.header.pass = pass;
+        self
+    }
+
+    /// The model under a new name, for a hand with this mean and standard
+    /// deviation of a pen step.
+    #[cfg(feature = "train")]
+    pub(crate) fn with_hand(
+        mut self,
+        name: &str,
+        mean: [f32; 2],
+        std: [f32; 2],
+    ) -> Result<Model, ModelError> {
+        self.header.name = name.to_owned();
+        self.header.mean = mean;
+        self.header.std = std;
+        self.header.needed()?;
+        Ok(self)
     }
 
     pub(crate) fn header(&self) -> &Header {
@@ -565,6 +627,37 @@ mod tests {
         assert_eq!(again.header().cap_height, 6.0);
         for (name, _, _) in m.header().needed().unwrap() {
             assert_eq!(again.numbers(&name), m.numbers(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_old_file_has_the_usual_limit() {
+        assert_eq!(Model::from_bytes(TINY).unwrap().pass(), 0.15);
+    }
+
+    #[test]
+    fn the_limit_survives_saving() {
+        for limit in [0.4, 1.0] {
+            let bytes = crate::testing::tiny().with_pass(limit).to_bytes();
+            assert_eq!(Model::from_bytes(&bytes).unwrap().pass(), limit);
+        }
+    }
+
+    #[test]
+    fn the_usual_limit_is_not_written() {
+        let bytes = crate::testing::tiny().to_bytes();
+        let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let header: serde_json::Value = serde_json::from_slice(&bytes[12..12 + len]).unwrap();
+        assert_eq!(header.get("pass"), None);
+    }
+
+    #[test]
+    fn a_senseless_limit_is_refused() {
+        // JSON has no NaN: a saved one is `null`.
+        for limit in [f64::NAN, 0.0, -0.15, 1.01, 5.0, 1e39] {
+            let bytes = with_header(|h| h["pass"] = serde_json::json!(limit));
+            let found = Model::from_bytes(&bytes).err();
+            assert_eq!(found, Some(ModelError::Damaged), "{limit}");
         }
     }
 

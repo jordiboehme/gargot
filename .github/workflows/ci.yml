@@ -39,7 +39,9 @@ jobs:
       - name: cargo doc
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --locked
+        run: |
+          cargo doc --no-deps --locked
+          cargo doc --no-deps --locked --all-features
 
       - name: The package builds on its own
         run: cargo package --locked
@@ -64,6 +66,11 @@ jobs:
         env:
           GARGOT_FAST: 1
         run: cargo test --locked
+
+      - name: cargo test with all features
+        env:
+          GARGOT_FAST: 1
+        run: cargo test --locked --all-features
 
   # The oldest Rust that Cargo.toml promises.
   oldest-rust:

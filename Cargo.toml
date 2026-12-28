@@ -1,6 +1,6 @@
 [package]
 name = "gargot"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MPL-2.0"
@@ -10,12 +10,14 @@ documentation = "https://docs.rs/gargot"
 readme = "README.md"
 keywords = ["handwriting", "plotter", "neural-network", "strokes", "svg"]
 categories = ["graphics", "text-processing"]
-include = ["/src/**", "/examples/write.rs", "/README.md", "/LICENSE"]
+include = ["/src/**", "/examples/write.rs", "/examples/learn.rs", "/README.md", "/LICENSE"]
 
 [features]
 # What the example `sheet` needs to look inside. Not part of the API: it can
 # change in any release.
 tools = []
+# Learning from a person's own pen strokes.
+train = []
 
 # As low as they work: programs that use this crate pin their own versions.
 [dependencies]
@@ -31,5 +33,12 @@ zip = { version = "9.6", default-features = false, features = ["deflate-flate2-z
 name = "sheet"
 required-features = ["tools"]
 
+[[example]]
+name = "learn"
+required-features = ["train"]
+# It has tests of its own.
+test = true
+
 [package.metadata.docs.rs]
+all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
