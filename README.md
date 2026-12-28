@@ -17,6 +17,7 @@
   <a href="#status">Status</a> ·
   <a href="#what-it-does">Features</a> ·
   <a href="#use-it">Use it</a> ·
+  <a href="#teach-it-your-hand">Your hand</a> ·
   <a href="#made-for">Made for</a> ·
   <a href="#built-on-ductus">Built on Ductus</a> ·
   <a href="#the-model">The model</a> ·
@@ -46,6 +47,7 @@ Early, but it writes. The crate is young, so the API can still change between 0.
 - **Text in, strokes out.** You get a list of pen strokes with their points, in the order a hand would write them.
 - **Umlauts, accents and signs.** The network only learned English. Gargot adds the marks for German, Spanish, Catalan (yes, "col·lecció" works), French, Polish, Czech and more. It also draws the signs the network can't write.
 - **It reads its own writing.** A second network reads every try, and the best one wins. If a line is still hard to read, Gargot tells you.
+- **It can learn your hand.** Give it lines you wrote with a digital pen and the text of each line. [See below](#teach-it-your-hand).
 - **From wild to neat.** You choose how careful the hand is.
 - **Everything local.** No account, no cloud. Plain Rust on the CPU, no Python and no GPU. A line takes about half a second on my Mac (an M5).
 
@@ -90,6 +92,45 @@ Just want to see it write? This makes an SVG:
 cargo run --release --example write -- out/ductus-base-1.fchw hello.svg "Hello there"
 ```
 
+## Teach it your hand
+
+Gargot can learn how you write. It needs lines you wrote with a digital pen (a Supernote, a drawing tablet, anything that records the path of the pen) and the text of every line. No GPU, no Python, no cloud: your notes never leave your computer. Gargot doesn't open the files of your device, so getting the strokes out of them is up to your program.
+
+```sh
+cargo add gargot --features train
+```
+
+```rust
+use gargot::train::{LearnOptions, Sample};
+use gargot::{Control, Model};
+
+let base = Model::from_bytes(&std::fs::read("ductus-base-1.fchw")?)?;
+let samples: Vec<Sample> = my_lines(); // the text and the strokes of each line
+let learned = base.learn("my hand", &samples, &LearnOptions::default(), &Control::new())?;
+std::fs::write("my-hand.fchw", learned.model.to_bytes())?;
+```
+
+Good to know:
+
+- **How many lines:** at least 50 good ones. More is better. I used 1000 lines from my notes, and 564 of them were good enough to learn from.
+- **Wrong texts are no problem.** Gargot reads every line itself. It leaves out the ones where the text doesn't fit, and tells you which ones it isn't sure about. So the text can come from a handwriting recognition.
+- **About the same size.** A few large headings are fine. When many lines are much larger than the others, scale them down first.
+- **No notes at hand?** `train::practice` gives you sentences to copy. They have the letters that are still rare in your lines.
+- **It takes time.** 1000 lines took 10 minutes on my Mac (an M5) and 1.4 GB of memory. A small Linux server with 4 cores needed 20 minutes for 120 lines. An old computer can need hours.
+- **It gets as close to your hand as it can, but you can still read it.** After every round it writes test words. When it can read less than half of them, it stops. If your handwriting is terrible (mine is), the result is a bit tidier than you.
+- **Umlauts and accents** are not learned yet: lines with them are left out. The new model can still write them, because Gargot adds the marks itself.
+
+There is an example that does all of this with a JSON file:
+
+```sh
+cargo run --release --features train --example learn -- out/ductus-base-1.fchw my-lines.json my-hand.fchw
+```
+
+Two things to keep in mind:
+
+- **A learned model can imitate a person's handwriting.** Only teach it a hand when that person agrees, and treat the file like a signature: keep it private.
+- **The terms of the base model stay.** A model that learned from `ductus-base-1` has [the same terms](#may-i-use-the-model).
+
 ## Made for
 
 I write Gargot for two apps of mine. Both are free and open source:
@@ -103,7 +144,7 @@ You use Gargot, too? Tell me in an [issue](https://github.com/jordiboehme/gargot
 
 Gargot would not exist without [**Ductus**](https://github.com/milar111/Ductus) by **Daniel Yordanov**. Ductus learns your handwriting and lets a pen plotter write with it. Daniel trained the network that writes and the one that reads it back. The trick to let the second one judge the first comes from Ductus, too. He put it all on GitHub for everybody and kindly let me use his models. Thank you, Daniel!
 
-If you want a model of your own hand, go to Ductus: it has the recorder and the training. Gargot has neither, but it can use the model you made there (`Model::with_writer`). That part is new and needs testers.
+Gargot can [learn your hand](#teach-it-your-hand) itself now, and that stands on Daniel's work, too: the settings of the training and the idea to reward writing that can be read come from Ductus. Ductus also has a recorder for your lines. A model you made there works in Gargot (`Model::with_writer`).
 
 Two more thanks:
 

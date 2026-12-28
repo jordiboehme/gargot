@@ -28,6 +28,14 @@ After a change to the writing, make a sample sheet before and after with the sam
 cargo run --release --features tools --example sheet -- sheet out/ductus-base-1.fchw out/sheet.svg 11
 ```
 
+The training needs the feature `train`. After a change there, let it learn a made-up hand (this takes some minutes) and compare the numbers it prints with the ones before:
+
+```sh
+GARGOT_MODEL="$PWD/out/ductus-base-1.fchw" cargo test --release --features train it_learns_another_hand -- --ignored --nocapture
+```
+
+Its gradients are checked against PyTorch. `tools/reference.py train` makes the numbers for that. Please never put real handwriting of a person into a test or an issue.
+
 ## Clean room
 
 The network code is written from [the paper by Alex Graves](https://arxiv.org/abs/1308.0850) and from the names and sizes in the model files. Please don't copy or translate code from other projects. Dependencies must have a permissive or MPL license, and their version should be as low as it works, because apps pin their own.
