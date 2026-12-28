@@ -96,6 +96,10 @@ cargo run --release --example write -- out/ductus-base-1.fchw hello.svg "Hello t
 
 Gargot can learn how you write. It needs lines you wrote with a digital pen (a Supernote, a drawing tablet, anything that records the path of the pen) and the text of every line. No GPU, no Python, no cloud: your notes never leave your computer. Gargot doesn't open the files of your device, so getting the strokes out of them is up to your program.
 
+**You have a Supernote?** Then you don't need to write any code. [Notedown](https://github.com/jordiboehme/notedown) for the Mac (0.3.0 or newer) learns your hand from the notes you have already. It finds the lines, reads their text and asks you where it isn't sure: open Settings, Handwriting. When it's done, you can export the model and use it with Gargot.
+
+For everything else there is the library:
+
 ```sh
 cargo add gargot --features train
 ```
@@ -135,8 +139,8 @@ Two things to keep in mind:
 
 I write Gargot for two apps of mine. Both are free and open source:
 
-- **[FlatCraft](https://flatcraft.diy)** is for your cutting plotter: vinyl, paper, and pens too. It keeps good machines out of landfill, with pro results and a journal that remembers every cut. Handwriting for cards and gift tags comes with the next version.
-- **[Notedown](https://github.com/jordiboehme/notedown)** reads the handwriting on your Supernote and turns it into Markdown for you and your AI agents. The idea for Gargot is the way back: text that lands in your notes as ink. That one is not built yet.
+- **[FlatCraft](https://flatcraft.diy)** is for your cutting plotter: vinyl, paper, and pens too. It keeps good machines out of landfill, with pro results and a journal that remembers every cut. It writes your cards and gift tags by hand.
+- **[Notedown](https://github.com/jordiboehme/notedown)** reads the handwriting on your Supernote and turns it into Markdown for you and your AI agents. It can also [learn your hand](#teach-it-your-hand) from your notes. The next idea is the way back: text that lands in your notes as ink. That one is not built yet.
 
 You use Gargot, too? Tell me in an [issue](https://github.com/jordiboehme/gargot/issues), and I'll add your project here.
 
