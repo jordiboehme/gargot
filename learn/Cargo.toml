@@ -6,6 +6,9 @@ rust-version = "1.99"
 license = "MPL-2.0"
 description = "Learns a person's handwriting for Gargot from their pen strokes and keeps it in a private folder"
 repository = "https://github.com/jordiboehme/gargot"
+documentation = "https://docs.rs/gargot-learn"
+keywords = ["handwriting", "gargot", "neural-network", "strokes", "plotter"]
+categories = ["graphics", "artificial-intelligence"]
 include = ["/src/**", "/README.md", "/LICENSE"]
 
 [features]

@@ -21,8 +21,13 @@ pub struct Line {
     pub note: String,
     /// The page number in the note, from 1. 0 without notes.
     pub page: usize,
-    /// In pen order. They are written to 1 decimal: enough to show the ink. So the id of a
-    /// line that was read back does not come from them.
+    /// In pen order, as x and y in any unit, y down. All lines of one call must have the same
+    /// unit. The writing should have about the same size, too. A few large headings do no harm.
+    /// When many lines are three times larger than the others, scale them down first, or small
+    /// lines can be left out.
+    ///
+    /// They are written to 1 decimal: enough to show the ink in page pixels, too rough for a
+    /// unit like inches. So the id of a line that was read back does not come from them.
     #[serde(serialize_with = "write_rounded")]
     pub strokes: Vec<Stroke>,
 }
@@ -59,7 +64,8 @@ impl fmt::Debug for Line {
     }
 }
 
-/// The id of a line: the same strokes always have the same.
+/// The id of a line: the same strokes always have the same. In another unit they have another,
+/// so keep the unit, or the answers do not find their lines.
 pub fn line_id(strokes: &[Stroke]) -> String {
     let mut hash = Sha256::new();
     for stroke in strokes {

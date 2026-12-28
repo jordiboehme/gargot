@@ -1,6 +1,9 @@
 //! The pen strokes of a page, as the lines that were written.
 
-/// The points of one pen stroke in page pixels, y down.
+/// The points of one pen stroke as x and y, y down.
+///
+/// In a [`Line`](crate::Line) they can have any unit, see [`Line::strokes`](crate::Line::strokes).
+/// [`ink_lines`] and [`pair`] need the pixels of a Supernote page: 1404 x 1872, 300 per inch.
 pub type Stroke = Vec<[f64; 2]>;
 
 /// A box on a page in page pixels, y down.
@@ -82,6 +85,9 @@ fn letter_height(boxes: &[(usize, [f64; 4])]) -> f64 {
 
 /// Splits the strokes of a text into its lines, from top to bottom. The
 /// strokes of a line stay in pen order. Broken strokes are left out.
+///
+/// The strokes are in the pixels of a Supernote page (1404 x 1872, 300 per inch): what is a dot
+/// or a line is told with numbers made for them. Scale other strokes to that first.
 pub fn ink_lines(strokes: &[Stroke]) -> Vec<Vec<Stroke>> {
     let boxes: Vec<_> = strokes
         .iter()
@@ -135,6 +141,8 @@ pub fn ink_lines(strokes: &[Stroke]) -> Vec<Vec<Stroke>> {
 /// Pairs the lines of a text with the strokes of its page. `area` is the box of the
 /// text on the page. Strokes whose centre is more than 8 px outside it are left out.
 /// Without the same number of ink lines and text lines there is no pair.
+///
+/// `area` and `page` are in the pixels of a Supernote page, as for [`ink_lines`].
 pub fn pair(lines: Vec<String>, area: Area, page: &[Stroke]) -> Vec<Pair> {
     let across = area.x0 - 8.0..=area.x1 + 8.0;
     let down = area.y0 - 8.0..=area.y1 + 8.0;

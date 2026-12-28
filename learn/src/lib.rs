@@ -30,7 +30,14 @@
 //! # fn main() {}
 //! ```
 //!
-//! Texts and strokes never get into a log or a `Debug` output.
+//! Call [`sweep`] when the program starts: it finishes a delete that a crash cut off. On Windows
+//! the private folder has the rights of the data folder, so choose one that only this person can
+//! open.
+//!
+//! Texts and strokes never get into an error or a `Debug` output, with two exceptions.
+//! `Error::Write` names the characters of a typed text that cannot be written. `WrittenLine` is
+//! from Gargot and shows its strokes with `{:?}`, so do not log it. A [`Look`] shows which
+//! letters are rare, but no text and no strokes.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

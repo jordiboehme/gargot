@@ -57,6 +57,10 @@ line.note = "Diary".into();
 line.page = 2;
 ```
 
+The points are x and y, and y goes down. `look` and `learn` take any unit, but all lines of one call must have the same one and about the same size, or small lines can be left out. `ink_lines` and `pair` need the pixels of a Supernote page (1404 x 1872, 300 per inch), so scale other strokes to that first.
+
+`look` gives you the lines to ask the person about. Keep each correction with `folder.answer(&line.id, Some(Answer::Text(text)))`, or `Answer::LeaveOut` for a line to skip. The next `look` and `learn` get them from `folder.answers()`. A line that is nearly one of the practice sentences gets the exact sentence and counts as checked, so nobody has to confirm it.
+
 `learn` needs at least 50 good lines (`ENOUGH`). More is better.
 
 Without the default feature `learn` you get the lines, the answers and the private folder, but not Gargot.
@@ -65,7 +69,12 @@ Without the default feature `learn` you get the lines, the answers and the priva
 
 A learned model can imitate the handwriting of a person. Only learn a hand when that person agrees. Treat the model like a signature.
 
-Texts and strokes never get into an error or a `Debug` output of this crate. There is one exception: the error for a typed text that cannot be written names the characters that are not possible.
+Texts and strokes never get into an error or a `Debug` output of this crate, with two exceptions:
+
+- The error for a typed text that cannot be written names the characters that are not possible.
+- `WrittenLine` comes from Gargot and shows its strokes with `{:?}`. Do not log it.
+
+A `Look` shows with `{:?}` which letters are still rare, but no text and no strokes.
 
 ## May I use the model?
 
@@ -75,8 +84,10 @@ A model that you learn starts from the base model, so treat it the same way. The
 
 ## The private folder
 
-The files are in `<data>/hand/<name>/`. On Mac and Linux only you can open them. The data folder `<data>` must exist, `HandFolder` never makes it.
+The files are in `<data>/hand/<name>/`. On Mac and Linux only you can open them. On Windows they have the rights of `<data>`, so choose a data folder that only this person can open. The data folder `<data>` must exist, `HandFolder` never makes it.
 
 - Keep one `HandFolder` open for each hand. Clones are fine.
 - After a `delete` this folder writes nothing any more. Open a new one.
+- When another program deleted the folder and somebody made it again, a `HandFolder` from before gives `Gone`. It never reads, changes or deletes the new one. This works from its first `claim` or write on.
+- Call `sweep(data)` when your program starts. It finishes a delete that a crash cut off.
 - On Windows a delete can fail with `Busy` while a file of the folder is open. Nothing was changed then. Close it and try again.
