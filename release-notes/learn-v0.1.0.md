@@ -1,4 +1,4 @@
-# The Sorcerer's Apprentice
+# The Wand Chooses the Wizard
 
 The part that learns a hand is a library of its own now: gargot-learn.
 
